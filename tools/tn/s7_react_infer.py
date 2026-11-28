@@ -7,6 +7,7 @@ import sys, json, zipfile, time, io, numpy as np, cv2
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, sys.argv[1]); from react_demo import SGG_ONNX_Standalone
 m = SGG_ONNX_Standalone(sys.argv[2], provider='CUDAExecutionProvider', rel_conf=0.01, box_conf=0.1)
+assert m.session.get_providers()[0] == 'CUDAExecutionProvider', f'ONNX runs on {m.session.get_providers()}: CUDA provider missing'
 psg = json.load(open(sys.argv[5] if len(sys.argv) > 5 else '/cs/research/pplv/comp_bridge/qclip/data/psg/psg.json'))
 names = psg['thing_classes'] + psg['stuff_classes']; preds = psg['predicate_classes']
 def to_psg(v, pool):   # ONNX label name -> PSG index: exact, else the PSG names sharing the stem ('door' -> 'door-stuff')
