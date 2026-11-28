@@ -1,18 +1,21 @@
 """Step 7 data: frozen CLIP ViT-B/32 embedding of every PSG object (box expanded to a square around its centre, clipped to the
-image, then CLIP's preprocess), in graphs.pt object order -> data/psg/crops_b32.pt (fp16, N_obj x 512). GPU.
-  PYTHONPATH=. python tools/tn/s7_crops.py"""
-import io, zipfile, torch, clip
+image, then CLIP's preprocess), in the graph file's object order -> crops file (fp16, N_obj x 512). GPU.
+  PYTHONPATH=. python tools/tn/s7_crops.py [graphs.pt crops.pt]   (default data/psg/graphs.pt -> data/psg/crops_b32.pt; a graph
+  file with 'src' = (zip under data/, member) per graph, e.g. data/react/graphs_*.pt, is read from those zips)"""
+import io, sys, zipfile, torch, clip
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
 
-G = torch.load('data/psg/graphs.pt')
+GP, OUT = (sys.argv[1], sys.argv[2]) if len(sys.argv) > 2 else ('data/psg/graphs.pt', 'data/psg/crops_b32.pt')
+G = torch.load(GP)
 _, preprocess = clip.load('ViT-B/32', device='cpu')
 class Crops(Dataset):
     def __init__(self): self.z = {}
-    def __len__(self): return len(G['file_name'])
+    def __len__(self): return len(G['src'] if 'src' in G else G['file_name'])
     def __getitem__(self, i):
-        f = G['file_name'][i]; s = f.split('/')[0]
-        if s not in self.z: self.z[s] = zipfile.ZipFile(f'data/mscoco/raw/images/{s}.zip')
+        if 'src' in G: s, f = G['src'][i]; s = 'data/' + s
+        else: f = G['file_name'][i]; s = f'data/mscoco/raw/images/{f.split("/")[0]}.zip'
+        if s not in self.z: self.z[s] = zipfile.ZipFile(s)
         img = Image.open(io.BytesIO(self.z[s].read(f))).convert('RGB'); W, H = img.size
         out = []
         for x1, y1, x2, y2 in G['obj_box'][G['obj_start'][i]:G['obj_start'][i + 1]].tolist():
@@ -30,4 +33,4 @@ with torch.no_grad():
         if k % 200 == 0: print(k * 16, 'images', flush=True)
 feats = torch.cat(feats)
 assert len(feats) == int(G['obj_start'][-1]), (len(feats), int(G['obj_start'][-1]))
-torch.save(feats, 'data/psg/crops_b32.pt'); print('crops', tuple(feats.shape))
+torch.save(feats, OUT); print('crops', tuple(feats.shape))

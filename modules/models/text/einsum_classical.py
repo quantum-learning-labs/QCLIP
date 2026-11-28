@@ -10,12 +10,12 @@ from tqdm import tqdm
 import os, zlib, multiprocessing
 import numpy as np
 
-DATA_KINDS = ('x', 'y')   # step 7: data leaves (no parameters; values from TNModel.data_fn, e.g. image-graph node vectors)
+DATA_KINDS = ('x', 'y', 'e', 'u', 'v')   # step 7: data leaves (no parameters; values from TNModel.data_fn, e.g. image-graph node vectors)
 
 def _bank_key(name, shape):
     # banks are keyed by shape; token modifiers ('k:', step 6), predicate modifiers ('m:', step 7) and data leaves ('x:',
     # 'y:', step 7) get their own bank though shaped like other vectors
-    return (name[0],) + tuple(shape) if name[:2] in ('k:', 'm:', 'x:', 'y:') else shape
+    return (name[0],) + tuple(shape) if name[:2] in ('k:', 'm:', 'x:', 'y:', 'e:', 'u:', 'v:') else shape
 
 def _is_data(key):
     return isinstance(key[0], str) and key[0] in DATA_KINDS

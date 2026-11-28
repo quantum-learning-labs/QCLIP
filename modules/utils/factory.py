@@ -79,8 +79,15 @@ def build_experiment(config, device):
                                        apex_dim=v.get('apex_dim', 128), relations=v.get('relations', True),
                                        use_global=v.get('global', True), scale_free=v.get('scale_free', True),
                                        max_tw=v.get('max_tw'), graph_negatives=v.get('graph_negatives', 0)).to(device)
+        elif method == 'graph_soft':   # step 7B: soft generated graphs + message-passing refinement (graph_tn_soft.py)
+            from modules.models.vision.graph_tn_soft import SoftGraphTN
+            v = config['vision']
+            image_model = SoftGraphTN(embedding_dim=config['embedding_dim'], graph_path=v['graph_path'], crops_path=v['crops_path'],
+                                      graph_dim=v.get('graph_dim', 32), apex_dim=v.get('apex_dim', 128), use_global=v.get('global', True),
+                                      scale_free=v.get('scale_free', True), refine_rounds=v.get('refine_rounds', 0),
+                                      graph_negatives=v.get('graph_negatives', 0)).to(device)
         else:
-            raise ValueError(f"tn: vision.method must be 'clip', 'ttn' or 'graph', got '{method}'")
+            raise ValueError(f"tn: vision.method must be 'clip', 'ttn', 'graph' or 'graph_soft', got '{method}'")
 
         text_model = TNModel(out_dim=config['embedding_dim'], engine=config['text'].get('tn_engine', 'grouped'),
                              init=config['text'].get('init', 'glorot'), scale_free=config['text'].get('scale_free', False),
