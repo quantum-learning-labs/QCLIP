@@ -43,18 +43,18 @@ class NounGroupBatchSampler(Sampler):
 
     def __iter__(self):
         pieces = self._pieces()
-        order = self.rng.permutation(len(pieces))
-        batch, caps = [], set()
-        batches = []
-        for p in order:
-            piece = pieces[p]
-            if len(batch) + len(piece) > self.batch_size or caps & {self.captions[i] for i in piece}:
-                if batch:
-                    batches.append(batch)
-                batch, caps = [], set()
-            batch += piece; caps |= {self.captions[i] for i in piece}
-        if batch and not (self.drop_last and len(batch) < self.batch_size):
-            batches.append(batch)
+        # first-fit packing over the open batches: a piece goes into the first batch with room and no shared caption
+        batches, caps = [], []
+        for p in self.rng.permutation(len(pieces)):
+            piece = pieces[p]; pc = {self.captions[i] for i in piece}
+            for b, c in zip(batches, caps):
+                if len(b) + len(piece) <= self.batch_size and not (c & pc):
+                    b += piece; c |= pc
+                    break
+            else:
+                batches.append(list(piece)); caps.append(set(pc))
+        if self.drop_last:
+            batches = [b for b in batches if len(b) == self.batch_size]
         for b in self.rng.permutation(len(batches)):
             yield [int(i) for i in batches[b]]
 
