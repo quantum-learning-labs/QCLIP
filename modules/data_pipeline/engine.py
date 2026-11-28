@@ -139,6 +139,15 @@ class DataEngine:
 
     def get_loader(self, compiled_data, split='train'):
         collate_fn = self.collate_fn if split in ('train', 'val') else load_obj(self.split_config(split)['collate_fn'])
+        if split == 'train' and self.config.get('natural_negatives'):
+            # natural hard negatives: batches packed with rows that share the true caption's nouns (natneg.py)
+            from modules.data_pipeline.natneg import NounGroupBatchSampler
+            ds = self.get_dataset(compiled_data, split=split)
+            df, cls = ds.compiled_df, type(ds)
+            sampler = NounGroupBatchSampler(df[f'{cls.pos_col}_diagram'], df[cls.pos_col], df[cls.image_col],
+                                            self.config['batch_size'], group_size=int(self.config['natural_negatives']))
+            return DataLoader(ds, batch_sampler=sampler, collate_fn=collate_fn, num_workers=self.config.get("num_workers", 0),
+                              pin_memory=self.config.get('pin_memory', False))
         return DataLoader(self.get_dataset(compiled_data, split=split), batch_size=self.config['batch_size'],
                           collate_fn=collate_fn, shuffle=(split == 'train'), num_workers=self.config.get("num_workers", 0),
                           pin_memory=self.config.get('pin_memory', False))   # pinning copies the caption recipes every batch
