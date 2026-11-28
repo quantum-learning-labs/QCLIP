@@ -1,0 +1,121 @@
+# Step 7B: soft REACT++ scene graphs on full MSCOCO (modules/models/vision/graph_tn_soft.py). Training graphs data/react/graphs_train.pt
+# (train2017); benchmark with --set vision.graph_path=data/react/graphs_eval_tw1.pt --set vision.crops_path=data/react/crops_eval.pt
+# --set vision.graph_negatives=0. B1: refine_rounds 0; B2: refine_rounds 2. Generated from dec_t3.yaml.
+model_type: tn
+batch_size: 512
+lr: 0.001
+weight_decay: 0.0001
+warmup_epochs: 1
+epochs: 3
+patience: 1000
+min_delta: 0.0
+save_best: false
+temperature: 0.07
+embedding_dim: 512
+text:
+  n: 128
+  s: 128
+  p: 128
+  bond_dim: 8
+  max_order: 2
+  decouple: true
+  word_dim: 128
+  tn_engine: levelwise
+  init: norm
+vision:
+  method: graph_soft
+  graph_path: data/react/graphs_train_tw1.pt
+  crops_path: data/react/crops_train.pt
+  graph_dim: 32
+  apex_dim: 128
+  global: true
+  scale_free: true
+  refine_rounds: 0
+  graph_negatives: 2
+dataset:
+  name: mscoco
+  class: modules.data_pipeline.datasets.CocoDataset
+  collate_fn: modules.data_pipeline.datasets.coco_collate_fn
+  eval_mapper: modules.models.fusion.engine.mscoco_mapper
+  train:
+    text_path: data/mscoco/processed/tn/train_negs.pkl
+    img_path: data/react/img_coco_train2017.pt
+  val:
+    text_path: data/mscoco/processed/tn/val_holdout.pkl
+    img_path: data/react/img_coco_train2017.pt
+    diagnostics:
+    - global_retrieval
+  test:
+    coco5k:
+      class: modules.data_pipeline.datasets.CocoDataset
+      collate_fn: modules.data_pipeline.datasets.coco_collate_fn
+      text_path: data/mscoco/processed/validation.pkl
+      img_path: data/react/img_coco_val2017.pt
+      task: global_retrieval
+      eval_mapper: modules.models.fusion.engine.mscoco_mapper
+    aro_rel:
+      class: modules.data_pipeline.datasets.ARODataset
+      collate_fn: modules.data_pipeline.datasets.aro_collate_fn
+      text_path: data/aro/processed/test_rel.pkl
+      img_path: data/react/img_aro.pt
+      task: evaluate_text_choice
+    aro_att:
+      class: modules.data_pipeline.datasets.ARODataset
+      collate_fn: modules.data_pipeline.datasets.aro_collate_fn
+      text_path: data/aro/processed/test_att.pkl
+      img_path: data/react/img_aro.pt
+      task: evaluate_text_choice
+    svo_std:
+      class: modules.data_pipeline.datasets.SVODataset
+      collate_fn: modules.data_pipeline.datasets.svo_collate_fn
+      text_path: data/svo-probes/processed/test.pkl
+      img_path: data/react/img_svo.pt
+      task: evaluate_image_choice
+    svo_swap_full:
+      class: modules.data_pipeline.datasets.SwapDataset
+      collate_fn: modules.data_pipeline.datasets.swap_collate_fn
+      text_path: data/svo-probes/processed/swap_full.pkl
+      img_path: data/react/img_svo.pt
+      task: evaluate_text_choice
+    svo_swap_animate:
+      class: modules.data_pipeline.datasets.SwapDataset
+      collate_fn: modules.data_pipeline.datasets.swap_collate_fn
+      text_path: data/svo-probes/processed/swap_animate.pkl
+      img_path: data/react/img_svo.pt
+      task: evaluate_text_choice
+    sugarcrepe_swap_object:
+      class: modules.data_pipeline.datasets.SugarCrepePPDataset
+      collate_fn: modules.data_pipeline.datasets.sugarcrepe_collate_fn
+      text_path: data/sugarcrepe/processed/swap_object.pkl
+      img_path: data/react/img_coco_val2017.pt
+      task: evaluate_sugarcrepe_pp
+    sugarcrepe_swap_atribute:
+      class: modules.data_pipeline.datasets.SugarCrepePPDataset
+      collate_fn: modules.data_pipeline.datasets.sugarcrepe_collate_fn
+      text_path: data/sugarcrepe/processed/swap_atribute.pkl
+      img_path: data/react/img_coco_val2017.pt
+      task: evaluate_sugarcrepe_pp
+    sugarcrepe_replace_object:
+      class: modules.data_pipeline.datasets.SugarCrepePPDataset
+      collate_fn: modules.data_pipeline.datasets.sugarcrepe_collate_fn
+      text_path: data/sugarcrepe/processed/replace_object.pkl
+      img_path: data/react/img_coco_val2017.pt
+      task: evaluate_sugarcrepe_pp
+    sugarcrepe_replace_attribute:
+      class: modules.data_pipeline.datasets.SugarCrepePPDataset
+      collate_fn: modules.data_pipeline.datasets.sugarcrepe_collate_fn
+      text_path: data/sugarcrepe/processed/replace_attribute.pkl
+      img_path: data/react/img_coco_val2017.pt
+      task: evaluate_sugarcrepe_pp
+    sugarcrepe_replace_relation:
+      class: modules.data_pipeline.datasets.SugarCrepePPDataset
+      collate_fn: modules.data_pipeline.datasets.sugarcrepe_collate_fn
+      text_path: data/sugarcrepe/processed/replace_relation.pkl
+      img_path: data/react/img_coco_val2017.pt
+      task: evaluate_sugarcrepe_pp
+    winoground:
+      class: modules.data_pipeline.datasets.WinoGroundDataset
+      collate_fn: modules.data_pipeline.datasets.winoground_collate_fn
+      text_path: data/winoground/processed/test.pkl
+      img_path: data/react/img_winoground.pt
+      task: evaluate_winoground

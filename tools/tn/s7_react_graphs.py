@@ -43,16 +43,16 @@ def make(dsets, out):
     G = collections.defaultdict(list); obj_start, rel_start = [0], [0]; capped = 0
     for ds in dsets:
         z = np.load(D + f'react/raw_{ds}.npz'); emb = torch.load(D + SRC[ds][1])
-        keys = [int(Path(str(k)).stem) for k in z['keys']]
-        bs, rs = z['box_start'], z['rel_start']
-        jobs = [(z['boxes'][bs[i]:bs[i + 1]], z['rels'][rs[i]:rs[i + 1]]) for i in range(len(keys))]
+        zkeys = z['keys']; keys = [int(Path(str(k)).stem) for k in zkeys]
+        bs, rs, BX, RL = z['box_start'], z['rel_start'], z['boxes'], z['rels']   # load once (NpzFile[...] re-reads every access)
+        jobs = [(BX[bs[i]:bs[i + 1]], RL[rs[i]:rs[i + 1]]) for i in range(len(keys))]
         with multiprocessing.get_context('fork').Pool(int(os.environ.get('TN_PATH_WORKERS', 8))) as pool:
             res = pool.map(build, jobs, chunksize=64)
         miss = 0
         for i, (k, (objs, r, dropped, tw)) in enumerate(zip(keys, res)):
             if k not in emb: miss += 1; continue
             b = jobs[i][0][objs]
-            G['key'].append(k); G['dataset'].append(ds); G['src'].append((SRC[ds][0], str(z['keys'][i])))
+            G['key'].append(k); G['dataset'].append(ds); G['src'].append((SRC[ds][0], str(zkeys[i])))
             G['obj_cls'].append(torch.tensor(b[:, 4], dtype=torch.long)); G['obj_box'].append(torch.tensor(b[:, :4]))
             G['obj_score'].append(torch.tensor(b[:, 5])); obj_start.append(obj_start[-1] + len(b))
             G['rel'] += [(a, o, int(p)) for a, o, p, _ in r]; G['rel_score'] += [sc for *_, sc in r]; rel_start.append(rel_start[-1] + len(r))

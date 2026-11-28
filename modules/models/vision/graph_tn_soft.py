@@ -20,16 +20,23 @@ from modules.models.text.einsum_classical import TNModel, _batched
 from modules.models.vision.graph_tn import elim_path, _graph_plan
 
 
+_SYM = {}
+def _sym(name, shape):
+    # one shared symbol dict per name (millions of graphs / variants reference the same objects instead of copies)
+    d = _SYM.get(name)
+    if d is None: d = _SYM[name] = {'name': name, 'shape': shape}
+    return d
+
 def compile_soft(row, obj_rows, edges, D, A):
     # edges: [(edge row, s local, o local)]
     n = len(obj_rows); z = get_symbol(0); k = [get_symbol(1 + j) for j in range(n)]
-    ins, syms = [z], [{'name': f'y:{row}', 'shape': (A,)}]
+    ins, syms = [z], [_sym(f'y:{row}', (A,))]
+    S, U, V = _sym('s:apex', (D, A)), _sym('u:0', (D, D + 1)), _sym('v:0', (D + 1, D))
     for j in range(n):
-        ins += [k[j], k[j] + z]; syms += [{'name': f'x:{obj_rows[j]}', 'shape': (D,)}, {'name': 's:apex', 'shape': (D, A)}]
+        ins += [k[j], k[j] + z]; syms += [_sym(f'x:{obj_rows[j]}', (D,)), S]
     for i, (er, s, o) in enumerate(edges):
         r = get_symbol(1 + n + i)
-        ins += [k[s] + r, r, r + k[o]]
-        syms += [{'name': 'u:0', 'shape': (D, D + 1)}, {'name': f'e:{er}', 'shape': (D + 1,)}, {'name': 'v:0', 'shape': (D + 1, D)}]
+        ins += [k[s] + r, r, r + k[o]]; syms += [U, _sym(f'e:{er}', (D + 1,)), V]
     return ','.join(ins) + '->' + z, syms
 
 
@@ -92,9 +99,8 @@ class SoftGraphTN(nn.Module):
         self.capped, self.tw = G.get('capped'), G['tw']
         eng = TNModel(out_dim=A, engine='levelwise', init='glorot', scale_free=scale_free, head='plain')
         eng.row_grads, eng.data_fn = False, self._data
-        order = [[{'name': f'x:{j}', 'shape': (D,)} for j in range(self.n_obj)], [{'name': f'y:{g}', 'shape': (A,)} for g in range(ng)],
-                 [{'name': f'e:{e}', 'shape': (D + 1,)} for e in range(self.n_edge)],
-                 [{'name': 'u:0', 'shape': (D, D + 1)}, {'name': 'v:0', 'shape': (D + 1, D)}, {'name': 's:apex', 'shape': (D, A)}]]
+        order = [[_sym(f'x:{j}', (D,)) for j in range(self.n_obj)], [_sym(f'y:{g}', (A,)) for g in range(ng)],
+                 [_sym(f'e:{e}', (D + 1,)) for e in range(self.n_edge)], [_sym('u:0', (D, D + 1)), _sym('v:0', (D + 1, D)), _sym('s:apex', (D, A))]]
         eng.from_symbols(order)
         with torch.no_grad():
             b, r = eng.sym_loc['s:apex']; nn.init.normal_(eng._bank(b)[r], std=D ** -0.5)
