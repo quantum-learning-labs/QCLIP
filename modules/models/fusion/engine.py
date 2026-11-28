@@ -431,6 +431,9 @@ class ContrastiveTrainer:
             tick('fwd_text')
 
             neg_emb = self.image_model(batch['neg_image'].to(self.device)) if getattr(self, 'hard_negatives', False) and 'neg_image' in batch else None
+            if neg_emb is None and getattr(self.image_model, 'graph_negatives', 0):   # step 7B: the batch's images with one relation corrupted
+                neg_emb, neg_valid = self.image_model.negatives(images)
+                neg_emb = neg_emb[neg_valid] if neg_valid.any() else None
             swap_kw = {}
             if getattr(self, 'swap_negatives', False) and 'swap_caption' in batch:
                 swap_kw = {'neg_text_emb': self.text_model(batch['swap_caption']), 'neg_text_valid': batch['swap_valid'].to(self.device)}

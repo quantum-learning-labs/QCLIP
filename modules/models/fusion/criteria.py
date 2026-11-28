@@ -259,7 +259,10 @@ class InfoNCE(nn.Module):
 
         logits = self._div(text_emb @ image_emb.T)   # classical embeddings: cosine logits (unit-norm inputs)
 
-        loss_t2i = self.cross_entropy(logits, labels)
+        logits_t2i = logits
+        if neg_image_emb is not None:   # step 7B: every caption also scores the batch's hard-negative images (extra columns)
+            logits_t2i = torch.cat([logits, self._div(text_emb @ neg_image_emb.flatten(start_dim=1).T)], dim=1)
+        loss_t2i = self.cross_entropy(logits_t2i, labels)
         logits_i2t = logits.T
         if neg_text_emb is not None:   # step 5c: every image also scores the batch's hard-negative captions (invalid ones dropped)
             sim_neg = self._div((neg_text_emb.flatten(start_dim=1) @ image_emb.T).T)   # [images, negative captions]

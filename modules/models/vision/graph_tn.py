@@ -119,7 +119,8 @@ def _graph_plan(args):
 
 class ImageGraphTN(nn.Module):
     def __init__(self, embedding_dim, graph_path='data/psg/graphs.pt', crops_path='data/psg/crops_b32.pt', graph_dim=32,
-                 apex_dim=128, relations=True, use_global=True, scale_free=True, rows=None, max_tw=None):
+                 apex_dim=128, relations=True, use_global=True, scale_free=True, rows=None, max_tw=None,
+                 graph_negatives=0, n_pred=None):
         # rows: compile only these graph rows (checks); None = all
         super().__init__()
         G = torch.load(graph_path)
@@ -154,6 +155,25 @@ class ImageGraphTN(nn.Module):
         # data leaves first, in data-row order, so that bank row = object row / graph row
         order = [[{'name': f'x:{j}', 'shape': (graph_dim,)} for j in range(start[-1])],
                  [{'name': f'y:{r}', 'shape': (apex_dim,)} for r in range(len(self.graphs))]]
+        self.n_pred = n_pred or len(G['predicate_names'])
+        if relations and graph_negatives:   # every predicate has a modifier (perturbed graphs may use one no training graph has)
+            order.append([{'name': 'a:rel.in', 'shape': (graph_dim, graph_dim)}, {'name': 'a:rel.out', 'shape': (graph_dim, graph_dim)}]
+                         + [{'name': f'm:{p}', 'shape': (graph_dim,)} for p in range(self.n_pred)])
+        # graph_negatives (vision.graph_negatives: K): K variants per graph with one relation corrupted (even k: predicate
+        # relabelled, odd k: subject/object reversed), seeded by the graph row; negatives() draws one per image per call
+        self.graph_negatives = int(graph_negatives or 0) if relations else 0
+        self.neg_graphs = [None] * len(self.graphs)
+        if self.graph_negatives:
+            import random
+            for r, g in enumerate(self.graphs):
+                if g is None or not rel[r]: continue
+                rng, out = random.Random(r), []
+                for k in range(self.graph_negatives):
+                    rr = list(rel[r]); e = rng.randrange(len(rr)); s_, o_, p_ = rr[e]
+                    rr[e] = (s_, o_, rng.choice([q for q in range(self.n_pred) if q != p_])) if k % 2 == 0 else (o_, s_, p_)
+                    out.append((rr, compile_graph(r, range(start[r], start[r + 1]), rr, graph_dim, apex_dim, relations)))
+                self.neg_graphs[r] = out
+            self._neg_rng = random.Random(12345)
         eng.from_symbols(order + [g[1] for g in self.graphs if g is not None])
         with torch.no_grad():
             for name in eng.symbols:
@@ -164,6 +184,11 @@ class ImageGraphTN(nn.Module):
         # explicit elimination-order paths (elim_path), searched by a fork pool, then the engine's caches
         todo = [(e, tuple(tuple(d['shape']) for d in sy), elim_path(start[r + 1] - start[r], rel[r], relations))
                 for r, (e, sy) in ((r, g) for r, g in enumerate(self.graphs) if g is not None)]
+        seen = {_batched(t[0]) for t in todo}
+        for r, negs in enumerate(self.neg_graphs):   # perturbed variants: only structures not already planned (reversals)
+            for rr, (e, sy) in negs or []:
+                if _batched(e) not in seen:
+                    seen.add(_batched(e)); todo.append((e, tuple(tuple(d['shape']) for d in sy), elim_path(start[r + 1] - start[r], rr, relations)))
         if len(todo) > 2000:
             with multiprocessing.get_context('fork').Pool(int(os.environ.get('TN_PATH_WORKERS', 0)) or len(os.sched_getaffinity(0))) as pool:
                 found = pool.map(_graph_plan, todo, chunksize=256)
@@ -182,6 +207,16 @@ class ImageGraphTN(nn.Module):
         self.engine.path_cache[key] = path; self.engine.level_cache[key] = plan
         self.graphs[r] = (e, sy)
         return self.graphs[r]
+
+    def negatives(self, img_vecs):
+        # one corrupted variant per image (graph_negatives); valid False where the graph has no relation (original used)
+        rows = img_vecs[:, 0].round().long().tolist()
+        batch, valid = [], []
+        for r in rows:
+            negs = self.neg_graphs[r]
+            valid.append(bool(negs)); batch.append(self._neg_rng.choice(negs)[1] if negs else self.graphs[r])
+        out = self.contract(batch)
+        return F.normalize(self.head(out), dim=-1, eps=1e-12), torch.tensor(valid, device=out.device)
 
     def _data(self, kind, rows):
         if kind == 'x':
