@@ -42,13 +42,20 @@ class DataEngine:
             data = load_pkl(self.config["dataset"][split]["text_path"])
             if split == 'train' and self.config.get('train_frac'):   # fixed random subset (smoke tests); saved in the run config
                 data = data.sample(frac=self.config['train_frac'], random_state=0).reset_index(drop=True)
-            return self.ansatz.compile_dataset(data, **compile_kwargs)
+            return self._register(self.ansatz.compile_dataset(data, **compile_kwargs))
         elif split not in ['train', 'val']:
             data = load_pkl(self.config["dataset"]["test"][split]["text_path"])
             compiled_data = self.ansatz.compile_dataset(data, **compile_kwargs)
-            return compiled_data
+            return self._register(compiled_data)
         else:
             raise ValueError(f"Unsupported split '{split}' for text compilation. Must be 'train' or 'val'.")
+
+    def _register(self, df):
+        # step 7D (vision.struct_readout): caption relation graph of every compiled caption, keyed by its symbols object
+        if self.config.get('vision', {}).get('struct_readout'):
+            from modules.models.fusion.caption_graph import register_frame
+            print(f"caption graphs registered: {register_frame(df)}")
+        return df
 
     def text_init(self, text_model, compiled_data):
         if hasattr(text_model, "from_symbols"):

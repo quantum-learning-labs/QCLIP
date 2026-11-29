@@ -437,6 +437,10 @@ class ContrastiveTrainer:
             swap_kw = {}
             if getattr(self, 'swap_negatives', False) and 'swap_caption' in batch:
                 swap_kw = {'neg_text_emb': self.text_model(batch['swap_caption']), 'neg_text_valid': batch['swap_valid'].to(self.device)}
+            st = getattr(self.image_model, 'struct', None)
+            if st is not None:   # step 7D: structural readout logits for the batch (and the swapped captions)
+                swap_kw['extra_logits'] = st.logits(texts, images)
+                if 'neg_text_emb' in swap_kw: swap_kw['extra_neg_logits'] = st.logits(batch['swap_caption'], images)
             if neg_emb is not None or swap_kw:
                 loss = self.loss_fn(text_emb, image_emb, neg_emb, **swap_kw)
             else:
@@ -548,15 +552,29 @@ class MMEvaluator:
                 m1_emb = self._encode_txt(batch["caption"])
                 pos_m2_emb = self._encode_img(batch["pos_image"])
                 neg_m2_emb = self._encode_img(batch["neg_image"])
-            pos_arr.append(self._score(m1_emb, pos_m2_emb))
-            neg_arr.append(self._score(m1_emb, neg_m2_emb))
+            sp, sn = 0.0, 0.0
+            if getattr(self.image_model, 'struct', None) is not None:   # step 7D: + gamma * structural score of each pair
+                if choice == 'text':
+                    sp, sn = self._struct_pairs(batch["pos_caption"], batch["image"]), self._struct_pairs(batch["neg_caption"], batch["image"])
+                else:
+                    sp, sn = self._struct_pairs(batch["caption"], batch["pos_image"]), self._struct_pairs(batch["caption"], batch["neg_image"])
+            pos_arr.append(self._score(m1_emb, pos_m2_emb) + sp)
+            neg_arr.append(self._score(m1_emb, neg_m2_emb) + sn)
             m1_u = unit(m1_emb)
-            pos_n_arr.append(self._score(m1_u, unit(pos_m2_emb)))
-            neg_n_arr.append(self._score(m1_u, unit(neg_m2_emb)))
+            pos_n_arr.append(self._score(m1_u, unit(pos_m2_emb)) + sp)
+            neg_n_arr.append(self._score(m1_u, unit(neg_m2_emb)) + sn)
         sims = tuple(torch.cat(a).cpu() for a in (pos_arr, neg_arr, pos_n_arr, neg_n_arr))
         if self._sims_cache is not None:
             self._sims_cache[key] = sims
         return sims
+
+    @torch.no_grad()
+    def _struct_pairs(self, captions, images, chunk=128):
+        # step 7D: gamma * S(caption_k, image_k) for paired lists (diagonal of chunked score matrices)
+        st = self.image_model.struct; images = images.to(self.device); out = []
+        for j in range(0, len(captions), chunk):
+            out.append(st.logits(captions[j:j + chunk], images[j:j + chunk]).diagonal())
+        return torch.cat(out)
 
     @torch.no_grad()
     def _encode_txt(self, texts):
@@ -593,10 +611,12 @@ class MMEvaluator:
         global_img_idx, global_txt_idx = 0, 0
         match_coordinates = []
 
+        raw_img, raw_txt = [], []
         for batch in dataloader:
             img_batch, txt_batch = batch_mapper(batch)
             img_emb = self._encode_img(img_batch)
             all_img.append(img_emb)   # kept on the device: the 5k x 25k scores and metrics run there
+            raw_img.append(img_batch)
 
             text_payload_batch = []
             for item_captions in txt_batch:
@@ -613,9 +633,14 @@ class MMEvaluator:
                 for c in item_captions:
                     text_payload_batch.append((c[0], c[1]))
             txt_emb = self._encode_txt(text_payload_batch)
-            all_txt.append(txt_emb)
+            all_txt.append(txt_emb); raw_txt += text_payload_batch
 
         similarity = self._readout(torch.cat(all_img, dim=0) @ torch.cat(all_txt, dim=0).conj().T)
+        st = getattr(self.image_model, 'struct', None)
+        if st is not None:   # step 7D: + gamma * structural score, captions in chunks against every image
+            imgs = torch.cat(raw_img).to(self.device)
+            for j in range(0, len(raw_txt), 64):
+                similarity[:, j:j + 64] += st.logits(raw_txt[j:j + 64], imgs).T
         n_imgs, m_txts = similarity.shape
 
         mask = torch.zeros((n_imgs, m_txts), dtype=torch.bool, device=similarity.device)
@@ -686,6 +711,10 @@ class MMEvaluator:
             sim_pos1 = self._score(img_emb, pos1_emb)
             sim_pos2 = self._score(img_emb, pos2_emb)
             sim_neg  = self._score(img_emb, neg_emb)
+            if getattr(self.image_model, 'struct', None) is not None:   # step 7D
+                sim_pos1 = sim_pos1 + self._struct_pairs(batch["pos_caption1"], batch["image"])
+                sim_pos2 = sim_pos2 + self._struct_pairs(batch["pos_caption2"], batch["image"])
+                sim_neg = sim_neg + self._struct_pairs(batch["neg_caption"], batch["image"])
             
             match = (sim_pos1 > sim_neg) & (sim_pos2 > sim_neg)
             correct += match.sum().item()
@@ -705,6 +734,10 @@ class MMEvaluator:
             s_i0_c1 = self._score(i0, c1)
             s_i1_c0 = self._score(i1, c0)
             s_i1_c1 = self._score(i1, c1)
+            if getattr(self.image_model, 'struct', None) is not None:   # step 7D
+                sp = self._struct_pairs
+                s_i0_c0 = s_i0_c0 + sp(batch["caption_0"], batch["image_0"]); s_i0_c1 = s_i0_c1 + sp(batch["caption_1"], batch["image_0"])
+                s_i1_c0 = s_i1_c0 + sp(batch["caption_0"], batch["image_1"]); s_i1_c1 = s_i1_c1 + sp(batch["caption_1"], batch["image_1"])
 
             t_match = (s_i0_c0 > s_i0_c1) & (s_i1_c1 > s_i1_c0)
             i_match = (s_i0_c0 > s_i1_c0) & (s_i1_c1 > s_i0_c1)

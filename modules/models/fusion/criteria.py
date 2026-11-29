@@ -251,13 +251,17 @@ class InfoNCE(nn.Module):
         return x / self.temperature if self.logit_scale is None else x * self.logit_scale.exp().clamp(max=100.0)
 
     def forward(self, text_emb: torch.Tensor, image_emb: torch.Tensor, neg_image_emb: torch.Tensor = None,
-                neg_text_emb: torch.Tensor = None, neg_text_valid: torch.Tensor = None) -> torch.Tensor:
+                neg_text_emb: torch.Tensor = None, neg_text_valid: torch.Tensor = None, extra_logits: torch.Tensor = None,
+                extra_neg_logits: torch.Tensor = None) -> torch.Tensor:
+        # extra_logits [captions, images] / extra_neg_logits [negative captions, images] (step 7D structural readout): added to
+        # the cosines before the temperature, so the eval score is cos + extra
         B = text_emb.size(0)
         labels = torch.arange(B, device=text_emb.device)
         text_emb = text_emb.flatten(start_dim=1)
         image_emb = image_emb.flatten(start_dim=1)
 
-        logits = self._div(text_emb @ image_emb.T)   # classical embeddings: cosine logits (unit-norm inputs)
+        sim = text_emb @ image_emb.T
+        logits = self._div(sim if extra_logits is None else sim + extra_logits)   # classical embeddings: cosine logits
 
         logits_t2i = logits
         if neg_image_emb is not None:   # step 7B: every caption also scores the batch's hard-negative images (extra columns)
@@ -265,7 +269,8 @@ class InfoNCE(nn.Module):
         loss_t2i = self.cross_entropy(logits_t2i, labels)
         logits_i2t = logits.T
         if neg_text_emb is not None:   # step 5c: every image also scores the batch's hard-negative captions (invalid ones dropped)
-            sim_neg = self._div((neg_text_emb.flatten(start_dim=1) @ image_emb.T).T)   # [images, negative captions]
+            sn = neg_text_emb.flatten(start_dim=1) @ image_emb.T
+            sim_neg = self._div((sn if extra_neg_logits is None else sn + extra_neg_logits).T)   # [images, negative captions]
             if neg_text_valid is not None:
                 sim_neg = sim_neg[:, neg_text_valid.to(sim_neg.device).bool()]
             if self.neg_weight != 1.0:

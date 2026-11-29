@@ -79,6 +79,11 @@ def build_experiment(config, device):
                                        apex_dim=v.get('apex_dim', 128), relations=v.get('relations', True),
                                        use_global=v.get('global', True), scale_free=v.get('scale_free', True),
                                        max_tw=v.get('max_tw'), graph_negatives=v.get('graph_negatives', 0)).to(device)
+            if v.get('struct_readout'):   # step 7D: structural readout (caption graph contracted into the image graph)
+                from modules.models.fusion.struct_readout import StructReadout
+                sr = v['struct_readout'] if isinstance(v['struct_readout'], dict) else {}
+                image_model.struct = StructReadout(config['text'].get('word_dim', 128), v.get('graph_dim', 32), image_model.n_pred,
+                                                   relations=sr.get('relations', True), gamma=sr.get('gamma', 0.1)).to(device)
         elif method == 'graph_soft':   # step 7B: soft generated graphs + message-passing refinement (graph_tn_soft.py)
             from modules.models.vision.graph_tn_soft import SoftGraphTN
             v = config['vision']
@@ -98,6 +103,8 @@ def build_experiment(config, device):
                              word_dropout=config['text'].get('word_dropout', 0.0), affine=affine,
                              oov_init=config['text'].get('oov_init', 'random')).to(device)
         loss_fn = classical_loss(config)
+        if getattr(image_model, 'struct', None) is not None:   # references only (not submodules: no shared parameters)
+            image_model.struct.__dict__['text'] = text_model; image_model.struct.__dict__['image'] = image_model
         
     elif model_type == "vqc":
         compiler = config['text']

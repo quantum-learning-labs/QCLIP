@@ -136,7 +136,7 @@ class ImageGraphTN(nn.Module):
         self.P_g = nn.Linear(clip_dim, apex_dim, bias=False)
         self.base_g = nn.Parameter(torch.randn(apex_dim) / apex_dim ** 0.5)
         nn.init.normal_(self.E.weight, std=graph_dim ** -0.5)
-        start = G['obj_start'].tolist()
+        start = G['obj_start'].tolist(); self.obj_start = start
         keep = set(range(len(start) - 1)) if rows is None else set(rows)
         # max_tw (vision.max_tw): relations dropped until each object graph has treewidth <= max_tw (memory: intermediates
         # grow as D^(tw+1) x A); counts kept in self.capped
