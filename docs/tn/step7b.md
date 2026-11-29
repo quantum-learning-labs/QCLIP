@@ -1,7 +1,7 @@
 # Step 7B: relation-sensitive training, REACT++ graphs, soft gates and message-passing refinement
 
 Branches: tn-step7 (part 1, code fd3a39e) and tn-step7b (part 2, code 58d64d8). Plan: `~/.claude/plans/shiny-doodling-aurora.md`.
-**Status: B1/B2 seed 1 finished but sat on a long chance-level plateau (section 5b); the B table uses seed 0. 7C (relation contrasts on both sides) running.**
+**Status: B1/B2 seed 1 finished but sat on a long chance-level plateau (section 5b); the B table uses seed 0. 7C done (section 5c).**
 
 ## 1. Summary
 - **Graph-perturbation negatives identify the relations (part 1, PSG ground-truth graphs).**
@@ -89,6 +89,33 @@ init such products are nearly the same direction for every image, so the contras
 breaks. Cheapest test: cosine similarity of image embeddings across a batch at init, soft REACT graphs vs PSG graphs vs objects only.
 Candidate fix in the spirit of step 6n: initialise so that every object message starts at the neutral element (Sᵀ base = 1, small
 deviations), making the product ≈ 1 + Σ_i deviations (bag-of-objects) at init.
+
+## 5c. 7C: relation contrasts on both sides (PSG ground-truth graphs, 2 seeds each)
+Text-side contrasts are the step-5d v2 caption negatives (`tools/tn/s5_make_negs.py`, policy prefer_rel: relation > modifier >
+noun), filtered to the PSG images (data/psg/splits/train_negs_v2_psg.pkl). G1NT = G1N + v2 caption negatives; R0T = frozen CLIP +
+v2 caption negatives. Short start plateaus only: 4-5 epochs (G1NT), 1-2 (R0T).
+
+| run | rsum (PSG pool) | SC replace rel / obj / att | SC swap att / obj | graph choice relabel / reverse |
+|---|---|---|---|---|
+| R0 frozen CLIP | 340.6 | .371 / .692 / .389 | .348 / .426 | n/a |
+| R0T + caption negatives | 342.8 (342.4 / 343.1) | **.413** / .671 / .400 | .315 / .421 | n/a |
+| G1 graph | 332.4 | .405 / .776 / .427 | .372 / .371 | .59 / .51 |
+| G1N + graph negatives | 318.2 | .401 / .780 / .425 | .383 / .465 | .91 / .84 |
+| G1NT both | 323.5 (328.7 / 318.3) | .411 / .780 / .381 | .350 / .406 | .91 / .83 |
+
+(SugarCrepe on the PSG-graph items, n = 627 for replace-relation, SE ~0.02. G1NT per-error: relabel .24-.28, add relation .25-.30,
+reverse .11-.15 t2i R@10, as G1N.)
+- **Contrasts on both sides do not beat caption negatives alone on caption relation tests:** replace-relation .411 vs .413.
+  Caption negatives lift the frozen-CLIP model by +.04; the graph image side, relation-identified or not, adds nothing on top.
+- The graph image side keeps its object advantage: replace-object .78 vs .67-.69.
+- **Reading:** each side learns its own relation code, and nothing ties them. The image predicates R_p (56 PSG classes) and the
+  caption's relation words (type tensors of prepositions and verbs) are separate parameters. They are aligned only through the
+  final vectors, which is evidently too weak for one-word relation swaps. Identification on each side is not identification
+  across sides.
+- **Proposed next (a fundamental change, not a fix):** share relation generators across the two modalities. Map each PSG predicate
+  to its caption words ('on', 'holding', 'riding', ...) and tie the image R_p to the text relation tensors (or a common factor of
+  both), so a caption relation and an image relation are the same tensor. That directly tests cross-modal identifiability (I) for
+  a shared-generator family, the thesis object, and needs no new data.
 
 ## 6. What it means
 - **Identifiability (requirement I) is a property of the training diagrams, not of the generator family.** The same model and
