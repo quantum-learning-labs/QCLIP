@@ -1,7 +1,11 @@
 """Step 7D: structural readout. Score of (caption c, image I) = log Z / max(1, n_nouns) with
-  Z = sum_{a: caption nouns -> objects of I or the empty object} prod_nouns phi(n, a_n) prod_triples psi(r, a_s, a_o)
+  Z = E_{a ~ uniform: caption nouns -> objects of I or the empty object} prod_nouns phi(n, a_n) prod_triples psi(r, a_s, a_o)
   log phi(n, j) = <U w_n, o_j> / sqrt(D) (o_j = the image TN's object leaf), log phi(n, empty) = nu
-  psi(r, j, j') = eps + sum_{image edges e: j -> j'} exp(<V w_r, q_{p_e}>)   (directed: subject j, object j')
+  psi(r, j, j') = 1 + sum_{image edges e: j -> j'} (exp(<V w_r, q_{p_e}>) - 1)   (directed: subject j, object j'; = exp(s) for one edge)
+Normalised (v2, 2f7cab8 -> this): the uniform expectation divides each noun's sum by (#objects + 1) and psi = 1 without an edge, so
+the score no longer grows with the image's object / edge count (v1: sum over assignments and psi = eps + sum exp(s) >= eps made
+log Z increase with every extra object or edge: a graph-size bias the contrastive loss cannot use; gamma shrank to 0.03).
+Parallel edges on one ordered pair combine as 1 + sum (e^s - 1) (exact e^{sum s} only for a single edge).
 w = the caption words' vectors in the text model (bank row + word_base, gathered as RowAdam leaves). The caption's noun/relation
 forest (caption_graph.py) is contracted exactly by leaf-to-root message passing, batched over every image of the batch, with the
 sparse image edges scattered in (no dense m x m tensors). relations=False: psi = 1 (noun-object alignment only).
@@ -96,10 +100,10 @@ class StructReadout(nn.Module):
         Wn = self._word_vecs(words)   # [N, word_dim]
         logphi = torch.einsum('nd,imd->nim', self.U(Wn), Opad) / math.sqrt(self.D)   # [N, Bi, M]
         logb = torch.cat([self.nu.expand(N, Bi, 1), logphi], dim=2).masked_fill(~mask.unsqueeze(0), float('-inf'))
+        logb = logb - torch.log(torch.tensor(nobj, device=dev, dtype=logb.dtype) + 1).view(1, Bi, 1)   # uniform expectation
         if tri and self.relations:
             Wr = self._word_vecs(rel_words)
             sc = (self.V(Wr) @ self.q.T).clamp(-20, 20)   # [T, n_pred]
-        eps = self.log_eps.exp()
         maxd = max(depth_of.values()) if depth_of else 0
         byd = defaultdict(list)
         for t in tri: byd[depth_of[t[0]]].append(t)
@@ -110,10 +114,10 @@ class StructReadout(nn.Module):
             lb = logb.index_select(0, ch)   # [C, Bi, M+1]
             lmax = lb.amax(dim=2, keepdim=True).clamp_min(-1e30)
             pc = (lb - lmax).exp()   # [C, Bi, M+1]
-            msg = eps * pc.sum(dim=2, keepdim=True).expand(-1, -1, M + 1).clone()
+            msg = pc.sum(dim=2, keepdim=True).expand(-1, -1, M + 1).clone()   # psi = 1 without an edge
             if self.relations and len(ei):
                 ri = torch.tensor([t[2] for t in ts], device=dev); subj = torch.tensor([t[3] for t in ts], device=dev)
-                w = sc.index_select(0, ri)[:, ep].exp()   # [C, E]
+                w = sc.index_select(0, ri)[:, ep].exp() - 1   # [C, E]: psi - 1 on each edge
                 src = torch.where(subj.unsqueeze(1), eo.unsqueeze(0), es.unsqueeze(0))   # parent is subject: child at the edge's object
                 tgt = torch.where(subj.unsqueeze(1), es.unsqueeze(0), eo.unsqueeze(0))
                 flat = pc.reshape(len(ts), -1)   # [C, Bi*(M+1)]

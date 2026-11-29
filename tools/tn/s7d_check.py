@@ -31,10 +31,10 @@ def brute(st, caps, img, rows):
                     lp += float(st.nu) if a[n_] == 0 else float(st.U(wv(w)) @ img.X[objs[a[n_] - 1]]) / math.sqrt(D)
                 for s_, rw, o_ in tr:
                     if st.relations:
-                        psi = math.exp(float(st.log_eps)) + sum(math.exp(max(-20, min(20, float(st.V(wv(rw)) @ st.q[p]))))
-                                                              for es, eo, p in edges if a[s_] == es + 1 and a[o_] == eo + 1)
-                        lp += math.log(psi)
-                terms.append(lp)
+                        psi = 1 + sum(math.exp(max(-20, min(20, float(st.V(wv(rw)) @ st.q[p])))) - 1
+                                      for es, eo, p in edges if a[s_] == es + 1 and a[o_] == eo + 1)
+                        lp += math.log(max(psi, 1e-30))
+                terms.append(lp - len(nouns) * math.log(m + 1))   # uniform expectation
             out[c, i] = (torch.logsumexp(torch.tensor(terms, dtype=torch.float64), 0)) / max(1, len(nouns))
     return out
 ok = True
@@ -58,7 +58,7 @@ for relations in (True, False):
     err = float((S.double() - B).abs().max()); print(f'[1] relations={relations}: max |logZ_mp - logZ_brute| = {err:.2e}'); ok &= err < 1e-4
     if relations:
         st.zero_grad(); (st.logits([('e', k) for k in keys], torch.tensor([[float(r)] for r in rows])) * torch.randn(6, 5)).sum().backward()
-        g = {n: float(p.grad.norm()) if p.grad is not None else 0.0 for n, p in st.named_parameters()}
+        g = {n: float(p.grad.norm()) if p.grad is not None else 0.0 for n, p in st.named_parameters() if n != 'log_eps'}
         leaf = sum(float(l.grad.norm()) for _, _, l in st.text._active if l.grad is not None)
         print('[3] grads', {k: f'{v:.1e}' for k, v in g.items()}, f'word leaves {leaf:.1e}'); ok &= all(v > 0 for v in g.values()) and leaf > 0
         with torch.no_grad(): st.gamma.zero_()
