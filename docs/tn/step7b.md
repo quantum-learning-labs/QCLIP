@@ -1,7 +1,7 @@
 # Step 7B: relation-sensitive training, REACT++ graphs, soft gates and message-passing refinement
 
 Branches: tn-step7 (part 1, code fd3a39e) and tn-step7b (part 2, code 58d64d8). Plan: `~/.claude/plans/shiny-doodling-aurora.md`.
-**Status: B1/B2 seed 1 still training (cluster); the B tables below are seed 0 and will be updated.**
+**Status: B1/B2 seed 1 finished but sat on a long chance-level plateau (section 5b); the B table uses seed 0. 7C (relation contrasts on both sides) running.**
 
 ## 1. Summary
 - **Graph-perturbation negatives identify the relations (part 1, PSG ground-truth graphs).**
@@ -72,6 +72,23 @@ Tools: `tools/tn/s7_graphchoice.py`, `s7_corrupt.py`; results `results/tn/step7/
 | Winoground text / image / group | .169 / .077 / .042 | .146 / .077 / .046 | .169 / .069 / .033 | .287 |
 
 Learned gates (B1 s0): a_e 0.35, b_e 0.42 (detector relation scores down-weighted), β_p in [−0.41, 0.13], η −4.7, |u| 3.8.
+
+## 5b. Seed 1: a long dead start (trainability)
+Both seed-1 runs (cluster, same code and config) stayed at chance-level loss (6.93) before escaping: B1 for about 24 epochs, B2 for
+about 119 (seed 0: about 2 epochs on the pool). Final train loss: B1 2.02 vs 1.23, B2 3.25 vs 1.23. Best rsum: B1 248.6, B2 75.7
+(seed 0: 311.0 / 313.2). Both still improving at epoch 149.
+
+| run | plateau (epochs at loss ≈ 6.93) | final train loss | rsum |
+|---|---|---|---|
+| B1 s0 / s1 | ~2 / ~24 | 1.23 / 2.02 | 311.0 / 248.6 |
+| B2 s0 / s1 | ~2 / ~119 | 1.23 / 3.25 | 313.2 / 75.7 |
+
+G1N on PSG had a short plateau too (epochs 0-3). So the seed-1 rows measure the escape time from a degenerate start, not the
+models. Hypothesis (untested): each image vector is an elementwise product over up to ~50 object messages (Sᵀ o_i). At random
+init such products are nearly the same direction for every image, so the contrastive loss sees identical images until the symmetry
+breaks. Cheapest test: cosine similarity of image embeddings across a batch at init, soft REACT graphs vs PSG graphs vs objects only.
+Candidate fix in the spirit of step 6n: initialise so that every object message starts at the neutral element (Sᵀ base = 1, small
+deviations), making the product ≈ 1 + Σ_i deviations (bag-of-objects) at init.
 
 ## 6. What it means
 - **Identifiability (requirement I) is a property of the training diagrams, not of the generator family.** The same model and
