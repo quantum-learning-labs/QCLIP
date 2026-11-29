@@ -22,6 +22,7 @@ class StructReadout(nn.Module):
         self.log_eps = nn.Parameter(torch.tensor(0.0)); self.nu = nn.Parameter(torch.tensor(0.0))
         self.gamma = nn.Parameter(torch.tensor(float(gamma)))
         self.text = None; self.image = None   # set by the factory (references, not submodules)
+        self.override = {}   # graph row -> (object rows, relations): per-error / graph-choice tools (corrupted graphs)
 
     def _word_vecs(self, words):
         # words: list of str -> [len, word_dim] word vectors (bank row + word_base); RowAdam leaf in training
@@ -48,8 +49,10 @@ class StructReadout(nn.Module):
         im = self.image
         # images: objects (index 0 = empty), padded to M + 1
         starts = im.obj_start
-        nobj = [starts[r + 1] - starts[r] for r in rows]; M = max(nobj) if nobj else 0
-        obj_rows = torch.tensor([j for r in rows for j in range(starts[r], starts[r + 1])], dtype=torch.long, device=dev)
+        objs_of = lambda r: list(self.override[r][0]) if r in self.override else list(range(starts[r], starts[r + 1]))
+        rels_of = lambda r: self.override[r][1] if r in self.override else im.rel[r]
+        nobj = [len(objs_of(r)) for r in rows]; M = max(nobj) if nobj else 0
+        obj_rows = torch.tensor([j for r in rows for j in objs_of(r)], dtype=torch.long, device=dev)
         O = im._data('x', obj_rows) if len(obj_rows) else torch.zeros(0, self.D, device=dev)
         Opad = torch.zeros(Bi, M, self.D, device=dev); mask = torch.zeros(Bi, M + 1, dtype=torch.bool, device=dev); mask[:, 0] = True
         o = 0
@@ -58,7 +61,7 @@ class StructReadout(nn.Module):
         # image edges (flat): image index, subject slot, object slot (slots 1..M), predicate
         ei, es, eo, ep = [], [], [], []
         for i, r in enumerate(rows):
-            for s_, o_, p_ in im.rel[r]:
+            for s_, o_, p_ in rels_of(r):
                 ei.append(i); es.append(s_ + 1); eo.append(o_ + 1); ep.append(p_)
         ei, es, eo, ep = (torch.tensor(x, dtype=torch.long, device=dev) for x in (ei, es, eo, ep))
         # caption nodes / triples (flat)
