@@ -18,7 +18,7 @@ from modules.models.vision.quantum_map import QuantumFeatureMap
 from modules.models.vision.clip import FrozenCLIP
 from modules.models.vision.image_model import TTNImageModel
 
-from modules.models.fusion.criteria import FS_InfoNCE, InfoNCE, UJ_InfoNCE, Pauli_InfoNCE, HS_InfoNCE
+from modules.models.fusion.criteria import FS_InfoNCE, InfoNCE, UJ_InfoNCE, Pauli_InfoNCE, HS_InfoNCE, Sigmoid_FS
 from modules.models.fusion.run import CheckpointManager
 from modules.data_pipeline.engine import DataEngine
 
@@ -37,7 +37,11 @@ def build_loss(config):
         return HS_InfoNCE(label_smoothing=ls, temperature=temp)
     if loss_name == 'fs':
         return FS_InfoNCE(label_smoothing=ls, temperature=temp)
-    raise ValueError(f"Unknown loss '{loss_name}' (pauli, uj, hs, fs)")
+    if loss_name == 'sigmoid':
+        if discard:
+            raise ValueError("loss 'sigmoid' is for pure states (text.discard: false)")
+        return Sigmoid_FS(t_init=config.get('sigmoid_t_init', 10.0), b_init=config.get('sigmoid_b_init', -10.0))
+    raise ValueError(f"Unknown loss '{loss_name}' (pauli, uj, hs, fs, sigmoid)")
 
 def build_experiment(config, device):
     model_type = config['model_type']
@@ -61,7 +65,7 @@ def build_experiment(config, device):
             image_model = TTNImageModel(embedding_dim=config['embedding_dim']).to(device)
 
         text_model = TNModel(out_dim=config['embedding_dim']).to(device)
-        loss_fn = build_loss(config) if 'loss' in config else InfoNCE()   # loss: hs = |cosine|
+        loss_fn = (build_loss(config) if 'loss' in config else InfoNCE()).to(device)   # loss: hs = |cosine|
         
     elif model_type == "vqc":
         compiler = config['text']
@@ -82,7 +86,7 @@ def build_experiment(config, device):
         text_model = VQCModel(out_q=config['embedding_qubits'], discard=config['text'].get('discard', False),
                               fuse=config['text'].get('fuse', 'auto'), fuse_mem_frac=config['text'].get('fuse_mem_frac', 0.25),
                               ckpt_mb=config['text'].get('ckpt_mb', 'auto'), ckpt_mem_frac=config['text'].get('ckpt_mem_frac', 0.35)).to(device)
-        loss_fn = build_loss(config)
+        loss_fn = build_loss(config).to(device)   # sigmoid: learned scale/bias on the device
         
     elif model_type == "microclip":   # MicroCLIP baseline: shrunk CLIP text transformer on the CLIP image vector
         ansatz = TokenCompiler()
@@ -92,7 +96,7 @@ def build_experiment(config, device):
         t = config['text']
         text_model = MicroCLIPModel(out_dim=config['embedding_dim'], width=t.get('width', 32), layers=t.get('layers', 2),
                                     heads=t.get('heads', 2), ff_dim=t.get('ff_dim'), max_len=t.get('max_len', 32)).to(device)
-        loss_fn = build_loss(config) if 'loss' in config else InfoNCE()
+        loss_fn = (build_loss(config) if 'loss' in config else InfoNCE()).to(device)
 
     elif model_type == "mlp":
         ansatz = MLPCompiler()
@@ -127,17 +131,20 @@ def load_experiment(config, device, checkpoint=None):
     return SimpleNamespace(ansatz=ansatz, image_model=image_model, text_model=text_model, loss_fn=loss_fn,
                            data=data, train=train, val=val, state=state)
 
-def build_optimizer(config, text_model, image_model):
+def build_optimizer(config, text_model, image_model, loss_fn=None):
     # VQC: Adam (circuit angles at qlr, classical image projector at clr), linear warm-up then cosine decay.
     # Classical models (tn, mlp): Adam on every parameter at lr, no schedule (as in notebooks/train_tn.ipynb)
     if config['model_type'] != 'vqc':
         params = list(text_model.parameters()) + list(image_model.parameters())
+        params += list(loss_fn.parameters()) if loss_fn is not None else []   # learned loss scale/bias (sigmoid)
         return torch.optim.Adam(params, lr=config['lr'], weight_decay=config.get('weight_decay', 0.0)), None
     quantum_params = list(text_model.parameters()) + list(image_model.params)
+    loss_params = list(loss_fn.parameters()) if loss_fn is not None else []   # learned loss scale/bias (sigmoid), at qlr
     classical_params = list(image_model.projector.parameters()) if config['vision']['method'] == 'mlp' else []
     optimizer = torch.optim.Adam(
         [{'params': quantum_params, 'lr': config['qlr']},
-         {'params': classical_params, 'lr': config['clr']}],
+         {'params': classical_params, 'lr': config['clr']},
+         {'params': loss_params, 'lr': config['qlr']}],
         betas=(0.9, 0.999), eps=1e-08, weight_decay=config.get('weight_decay', 1e-4)
     )
     if config.get('lr_schedule') == 'plateau':

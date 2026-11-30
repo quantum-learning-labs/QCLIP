@@ -40,7 +40,7 @@ if __name__ == "__main__":
     log_phase("Preparing Pipeline Execution")
     train_loader = exp.data.get_loader(exp.train, split='train')
     val_loader = exp.data.get_loader(exp.val, split='val')
-    optimizer, scheduler = build_optimizer(config, text_model, image_model)
+    optimizer, scheduler = build_optimizer(config, text_model, image_model, exp.loss_fn)
     print(f"Optimizer: {optimizer.__class__.__name__} | LR: {[g['lr'] for g in optimizer.param_groups]} | Weight Decay: {config.get('weight_decay', 1e-4)}")
     if scheduler is not None:
         print(f"Scheduler: {scheduler.__class__.__name__} | lr_schedule {config.get('lr_schedule', 'cosine')} | max_lr_cuts {config.get('max_lr_cuts')} | Warmup Epochs: {config.get('warmup_epochs', 5)} | Total Epochs: {config['epochs']}")

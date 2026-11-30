@@ -63,6 +63,37 @@ class FS_InfoNCE(BaseInfoNCELoss):
     def compute_similarity(self, text_emb: torch.Tensor, image_emb: torch.Tensor) -> torch.Tensor:
         return fs_similarity((unit_rows(text_emb) @ unit_rows(image_emb).conj().T).abs(), self.eps)
 
+class Sigmoid_FS(nn.Module):
+    # SigLIP-style pairwise sigmoid loss (Zhai et al. 2023) on the Fubini-Study similarity of FS_InfoNCE: every (caption, image)
+    # pair of the batch is its own binary decision, logit = t * fs_similarity + b with a learned scale t = exp(log_t) and bias b
+    # (init t = 10, b = -10 as in the paper), z = +1 for the matching pair and -1 otherwise; no softmax over the batch.
+    # Hard / swap negatives: every (negative caption, batch image) pair is one more z = -1 term. Normalised by the batch size.
+    def __init__(self, t_init: float = 10.0, b_init: float = -10.0, eps: float = 1e-7):
+        super().__init__()
+        self.log_t = nn.Parameter(torch.tensor(math.log(t_init)))
+        self.b = nn.Parameter(torch.tensor(float(b_init)))
+        self.eps = eps
+        self.label_smoothing = None
+
+    @property
+    def temperature(self) -> float:   # 1 / t, for logging and for distillation (compute_similarity / temperature)
+        return float(torch.exp(-self.log_t).item())
+
+    def compute_similarity(self, text_emb: torch.Tensor, image_emb: torch.Tensor) -> torch.Tensor:
+        return fs_similarity((unit_rows(text_emb) @ unit_rows(image_emb).conj().T).abs(), self.eps)
+
+    def forward(self, text_emb: torch.Tensor, image_emb: torch.Tensor, swap_text_emb: torch.Tensor = None,
+                swap_valid: torch.Tensor = None) -> torch.Tensor:
+        B = text_emb.size(0)
+        logits = self.compute_similarity(text_emb, image_emb) * self.log_t.exp() + self.b       # [captions, images]
+        z = 2 * torch.eye(B, device=logits.device, dtype=logits.dtype) - 1
+        loss = -F.logsigmoid(z * logits).sum()
+        if swap_text_emb is not None:
+            neg = swap_text_emb[swap_valid.bool()] if swap_valid is not None else swap_text_emb
+            if len(neg):
+                loss = loss - F.logsigmoid(-(self.compute_similarity(neg, image_emb) * self.log_t.exp() + self.b)).sum()
+        return loss / B
+
 class HS_InfoNCE(BaseInfoNCELoss):
     # density matrices: similarity = Tr(rho sigma) / sqrt(P_rho P_sigma), the Hilbert-Schmidt cosine including the identity component
     def __init__(self, temperature: float = 0.07, label_smoothing: float = 0.1):
