@@ -60,7 +60,7 @@ def build_experiment(config, device):
         ansatz = TNCompiler(obmap=obmap, decomp_fn=mps_proc)
         
         if config['vision']['method'] == 'amp':   # the CLIP vector itself (PCA to embedding_dim if < 512)
-            image_model = FrozenCLIP(pca_dim=config['embedding_dim']).to(device)
+            image_model = FrozenCLIP(in_dim=config.get('image_in_dim', 512), pca_dim=config['embedding_dim']).to(device)
         else:
             image_model = TTNImageModel(embedding_dim=config['embedding_dim']).to(device)
 
@@ -73,7 +73,7 @@ def build_experiment(config, device):
         ansatz = build_ansatz(compiler.get('ansatz', 'custom_v5'), obmap=obmap, layers=compiler['layers'])
         
         if config['vision']['method'] == 'amp':   # the CLIP vector amplitude-encoded (PCA to 2^embedding_qubits if < 512)
-            image_model = FrozenCLIP(classical=False, pca_dim=2 ** config['embedding_qubits']).to(device)
+            image_model = FrozenCLIP(in_dim=config.get('image_in_dim', 512), classical=False, pca_dim=2 ** config['embedding_qubits']).to(device)
         else:
             image_model = QuantumFeatureMap(k=config['embedding_qubits'], 
                                             layers=config['vision']['layers'], 
@@ -92,7 +92,7 @@ def build_experiment(config, device):
         ansatz = TokenCompiler()
         if config['vision']['method'] != 'amp':
             raise ValueError("microclip uses the CLIP image vector itself: set vision.method: amp")
-        image_model = FrozenCLIP(pca_dim=config['embedding_dim']).to(device)
+        image_model = FrozenCLIP(in_dim=config.get('image_in_dim', 512), pca_dim=config['embedding_dim']).to(device)
         t = config['text']
         text_model = MicroCLIPModel(out_dim=config['embedding_dim'], width=t.get('width', 32), layers=t.get('layers', 2),
                                     heads=t.get('heads', 2), ff_dim=t.get('ff_dim'), max_len=t.get('max_len', 32)).to(device)
@@ -101,7 +101,7 @@ def build_experiment(config, device):
     elif model_type == "mlp":
         ansatz = MLPCompiler()
         if config['vision']['method'] == 'amp':
-            image_model = FrozenCLIP().to(device)
+            image_model = FrozenCLIP(in_dim=config.get('image_in_dim', 512)).to(device)
         else:
             image_model = TTNImageModel(embedding_dim=config['embedding_dim']).to(device)
         text_model = MLPModel(hdim=config['text']['hidden_dim'], out_dim=config['embedding_dim']).to(device)
