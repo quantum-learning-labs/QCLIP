@@ -117,4 +117,30 @@ for tie in (False, True):
     with torch.no_grad():
         Soff = st.score_matrix([('e', k) for k in keys], X); st.relations = False; Sv = st.score_matrix([('e', k) for k in keys], X)
     e2 = float((Soff - Sv).abs().max()); print(f'[7] rel_off == alignment-only: {e2:.1e}'); ok &= e2 < 1e-6
+# ---- soft graphs: objects weighted by node gates v_j (alignment only) ----
+class SoftImage(Image):
+    def __init__(self, nobj, rels):
+        super().__init__(nobj, rels); self.lv = torch.log(torch.rand(self.obj_start[-1]) * 0.9 + 0.05)
+    def struct_objects(self, graph_rows, obj_rows): return self.X[obj_rows], self.lv[obj_rows]
+st = StructReadout(WD, D, NP, rel_dim=3, relations=False, gamma=0.7)
+with torch.no_grad(): st.U.weight.normal_(0, 1); st.nu.fill_(-0.2)
+st.__dict__['text'] = Text(); nobj = [random.randint(1, 4) for _ in range(5)]
+img = SoftImage(nobj, [[] for _ in nobj]); st.__dict__['image'] = img
+caps, keys = [], []
+for c in range(6):
+    n = random.randint(1, 3); nouns = [(k, random.choice(VOC)) for k in range(n)]; caps.append((nouns, []))
+    sk = [{'name': 'z%d' % c}]; keys.append(sk); REGISTRY[id(sk)] = (nouns, [])
+rows = list(range(len(nobj))); X = torch.tensor([[float(r)] for r in rows])
+S = st.score_matrix([('e', k) for k in keys], X); tm = st.text; B = torch.zeros(6, 5, dtype=torch.float64)
+for c, (nouns, _) in enumerate(caps):
+    for i, r in enumerate(rows):
+        objs = list(range(img.obj_start[r], img.obj_start[r + 1])); w = [1.0] + [float(img.lv[j].exp()) for j in objs]; Zt = 0.0
+        for a in itertools.product(range(len(objs) + 1), repeat=len(nouns)):
+            t = 1.0
+            for n_, (_, wd) in enumerate(nouns):
+                x = tm.bank[tm.sym_loc['w:' + wd][1]] + tm.extra['word_base']
+                t *= w[a[n_]] / sum(w) * math.exp(float(st.nu) if a[n_] == 0 else float(st.U(x) @ img.X[objs[a[n_] - 1]]) / math.sqrt(D))
+            Zt += t
+        B[c, i] = math.log(Zt) / len(nouns)
+err = float((S.double() - B).abs().max()); print(f'[8] soft gate-weighted expectation: max err {err:.2e}'); ok &= err < 1e-4
 print('ALL OK' if ok else 'CHECK FAILED')

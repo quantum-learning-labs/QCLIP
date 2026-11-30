@@ -15,7 +15,8 @@ form='pmi' (step 7E): each ordered object pair carries a label l in {none, predi
 log psi = s(r, l) - log sum_l' pi(l') e^{s(r, l')}, with pi = the label frequencies over ordered object pairs of the graphs and
 s(r, none) = <V w_r, q_none>. Then E_pi[psi] = 1: a random object pair is neutral, a matching edge gains and a mismatch (wrong
 predicate, reversed edge, or no edge) costs by the same normalisation, so the score has no "more edges is better" direction.
-Pairs with the empty object have psi = 1; parallel edges on one ordered pair average their psi.
+Soft graphs (graph_tn_soft, REACT++): objects are the gated leaves the contraction uses, and the assignment expectation weights
+object j by its node gate v_j (empty object weight 1) instead of uniformly. Pairs with the empty object have psi = 1; parallel edges on one ordered pair average their psi.
 tie=True: q_p = W_t (m_p - mean m), where m_p is the image TN's own relation modifier (R_p = A diag(m_p) B): the readout's
 predicate embedding IS the image generator (no free q_p); gradients of the readout reach m_p.
 rel_off (eval): psi = 1 (relations ablated). sc_fn (eval tools): callable(relation words) -> s [T, n_pred + 1] (oracle tests)."""
@@ -106,11 +107,18 @@ class StructReadout(nn.Module):
         rels_of = lambda r: self.override[r][1] if r in self.override else im.rel[r]
         nobj = [len(objs_of(r)) for r in rows]; M = max(nobj) if nobj else 0
         obj_rows = torch.tensor([j for r in rows for j in objs_of(r)], dtype=torch.long, device=dev)
-        O = im._data('x', obj_rows) if len(obj_rows) else torch.zeros(0, self.D, device=dev)
+        logw = None
+        if hasattr(im, 'struct_objects') and len(obj_rows):   # soft graphs: gated objects, weighted by their node gate v_j
+            O, logw = im.struct_objects(rows, obj_rows)
+        else:
+            O = im._data('x', obj_rows) if len(obj_rows) else torch.zeros(0, self.D, device=dev)
         Opad = torch.zeros(Bi, M, self.D, device=dev); mask = torch.zeros(Bi, M + 1, dtype=torch.bool, device=dev); mask[:, 0] = True
+        Wpad = torch.zeros(Bi, M, device=dev) if logw is not None else None
         o = 0
         for i, n in enumerate(nobj):
-            Opad[i, :n] = O[o:o + n]; mask[i, 1:n + 1] = True; o += n
+            Opad[i, :n] = O[o:o + n]; mask[i, 1:n + 1] = True
+            if Wpad is not None: Wpad[i, :n] = logw[o:o + n]
+            o += n
         # image edges (flat): image index, subject slot, object slot (slots 1..M), predicate
         ei, es, eo, ep, ek = [], [], [], [], []
         for i, r in enumerate(rows):
@@ -154,7 +162,12 @@ class StructReadout(nn.Module):
         Wn = self._word_vecs(words)   # [N, word_dim]
         logphi = torch.einsum('nd,imd->nim', self.U(Wn), Opad) / math.sqrt(self.D)   # [N, Bi, M]
         logb = torch.cat([self.nu.expand(N, Bi, 1), logphi], dim=2).masked_fill(~mask.unsqueeze(0), float('-inf'))
-        logb = logb - torch.log(torch.tensor(nobj, device=dev, dtype=logb.dtype) + 1).view(1, Bi, 1)   # uniform expectation
+        if Wpad is None:
+            logb = logb - torch.log(torch.tensor(nobj, device=dev, dtype=logb.dtype) + 1).view(1, Bi, 1)   # uniform expectation
+        else:   # expectation under a ~ (empty: 1, object j: v_j) / (1 + sum_j v_j)
+            Wm = Wpad.masked_fill(~mask[:, 1:], float('-inf'))
+            norm = torch.logsumexp(torch.cat([torch.zeros(Bi, 1, device=dev), Wm], 1), 1)
+            logb = logb + torch.cat([torch.zeros(Bi, 1, device=dev), Wpad], 1).unsqueeze(0) - norm.view(1, Bi, 1)
         if tri and rel_on:
             if self.sc_fn is not None:
                 sc = self.sc_fn(rel_words).to(dev)

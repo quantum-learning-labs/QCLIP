@@ -79,15 +79,6 @@ def build_experiment(config, device):
                                        apex_dim=v.get('apex_dim', 128), relations=v.get('relations', True),
                                        use_global=v.get('global', True), scale_free=v.get('scale_free', True),
                                        max_tw=v.get('max_tw'), graph_negatives=v.get('graph_negatives', 0)).to(device)
-            if v.get('struct_readout'):   # step 7D: structural readout (caption graph contracted into the image graph)
-                from modules.models.fusion.struct_readout import StructReadout
-                sr = v['struct_readout'] if isinstance(v['struct_readout'], dict) else {}
-                image_model.struct = StructReadout(config['text'].get('word_dim', 128), v.get('graph_dim', 32), image_model.n_pred,
-                                                   relations=sr.get('relations', True), gamma=sr.get('gamma', 0.1),
-                                                   form=sr.get('form', 'v2'), tie=sr.get('tie', False)).to(device)
-                image_model.struct.rel_off = bool(sr.get('rel_off', False))
-                image_model.struct.set_prior(image_model.obj_start, image_model.rel,
-                                             [r for r, g in enumerate(image_model.graphs) if g is not None])
         elif method == 'graph_soft':   # step 7B: soft generated graphs + message-passing refinement (graph_tn_soft.py)
             from modules.models.vision.graph_tn_soft import SoftGraphTN
             v = config['vision']
@@ -97,6 +88,17 @@ def build_experiment(config, device):
                                       graph_negatives=v.get('graph_negatives', 0)).to(device)
         else:
             raise ValueError(f"tn: vision.method must be 'clip', 'ttn', 'graph' or 'graph_soft', got '{method}'")
+        if method in ('graph', 'graph_soft') and config['vision'].get('struct_readout'):
+            v = config['vision']
+            # step 7D/7E: structural readout (caption graph contracted into the image graph)
+            from modules.models.fusion.struct_readout import StructReadout
+            sr = v['struct_readout'] if isinstance(v['struct_readout'], dict) else {}
+            image_model.struct = StructReadout(config['text'].get('word_dim', 128), v.get('graph_dim', 32), image_model.n_pred,
+                                               relations=sr.get('relations', True), gamma=sr.get('gamma', 0.1),
+                                               form=sr.get('form', 'v2'), tie=sr.get('tie', False)).to(device)
+            image_model.struct.rel_off = bool(sr.get('rel_off', False))
+            image_model.struct.set_prior(image_model.obj_start, image_model.rel,
+                                         [r for r, g in enumerate(image_model.graphs) if g is not None])
 
         text_model = TNModel(out_dim=config['embedding_dim'], engine=config['text'].get('tn_engine', 'grouped'),
                              init=config['text'].get('init', 'glorot'), scale_free=config['text'].get('scale_free', False),

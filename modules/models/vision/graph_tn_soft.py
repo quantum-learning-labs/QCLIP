@@ -50,6 +50,9 @@ class SoftGraphTN(nn.Module):
         n_cls, n_pred = len(G['class_names']), len(G['predicate_names'])
         os_, rs_ = G['obj_start'].tolist(), G['rel_start'].tolist(); ng = len(os_) - 1
         rel = G['rel']; ne = len(rel)
+        self.n_pred, self.obj_start = n_pred, os_   # structural readout (step 7E): object ranges and (s, o, p) edges per graph
+        rl = rel[:, :3].tolist()
+        self.rel = [[tuple(rl[e]) for e in range(rs_[g], rs_[g + 1])] for g in range(ng)]
         es = torch.tensor([os_[g] for g in range(ng) for _ in range(rs_[g + 1] - rs_[g])], dtype=torch.long)
         e_s, e_o, e_p, e_sc = es + rel[:, 0], es + rel[:, 1], rel[:, 2].clone(), G['rel_score'].float()
         self.graph_negatives = int(graph_negatives or 0)
@@ -150,6 +153,7 @@ class SoftGraphTN(nn.Module):
             h = h + self.gamma * agg / deg.clamp_min(1).unsqueeze(1)
         v = torch.sigmoid(a_n * self._logit(self.oscore.index_select(0, obj)) + b_n + h @ self.u).unsqueeze(1)
         X = self.base + v * h
+        self._vcache = (omap, v[:, 0])
         emap = torch.full((self.n_edge,), -1, dtype=torch.long, device=dev)
         if len(er):
             w = edge_gate(h); emap[er_t] = torch.arange(len(er), device=dev)
@@ -157,6 +161,13 @@ class SoftGraphTN(nn.Module):
         else:
             M = torch.zeros(0, self.D + 1, device=dev)
         self._cache = (omap, X, emap, M)
+
+    def struct_objects(self, graph_rows, obj_rows):
+        # structural readout: object leaves (gated, as the contraction sees them) and log node gates for obj_rows
+        self._prepare([self.metas[r] for r in graph_rows])
+        omap, X, _, _ = self._cache; _, v = self._vcache; i = omap.index_select(0, obj_rows)
+        self._cache = self._vcache = None
+        return X.index_select(0, i), torch.log(v.index_select(0, i).clamp_min(1e-6))
 
     def _data(self, kind, rows):
         if kind == 'x':
