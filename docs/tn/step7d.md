@@ -3,7 +3,7 @@
 Branch tn-step7b (code 5b699c5 for the normalised readout; v1 = 2f7cab8). Plan: `~/.claude/plans/shiny-doodling-aurora.md`.
 User decision (2026-11-29): no hard negatives as the improvement. Relations should enter the score through the architecture, i.e. a
 structural readout, trained with plain retrieval. The recipe is the same as every baseline, including its v1 swap negatives.
-**Status: G1S0 seed 1 running; tables below will be updated.**
+**Status: done (G1S 2 seeds, G1S0 2 seeds).**
 
 ## 1. Summary
 - **Readout.** score(c, I) = scale·(cos(s_c, v_I) + γ·S(c, I)) with S = (1/n_nouns)·log E_a[Π φ Π ψ].
@@ -18,7 +18,7 @@ structural readout, trained with plain retrieval. The recipe is the same as ever
   - The normalised version (uniform expectation, ψ = 1 without an edge) is used by the model: γ 0.3-0.5.
   - For the thesis readout axis: a contraction readout over graphs of varying size must be normalised for size, or the loss
     cannot use it.
-- **Noun-object alignment is the gain.** The alignment-only readout (G1S0, no relations in the readout) reaches rsum 356.6 on the
+- **Noun-object alignment is the gain.** The alignment-only readout (G1S0, no relations in the readout) reaches rsum 355.3 (2 seeds: 356.6 / 354.0) on the
   PSG pool (1 seed), against 340.6 for frozen CLIP and 332.4 for the pooled graph TN. It is the first TN image side above
   frozen CLIP here.
 - **Relations in the readout do not help yet.**
@@ -55,19 +55,22 @@ structural readout, trained with plain retrieval. The recipe is the same as ever
 | G1 | graph TN, pooled | 332.4 (335.6 / 329.2) | — | .405 / .776 / .427 | .372 / .371 |
 | G1S v1 | + structural, unnormalised | 338.4 (1 seed) | .03 | .407 / .764 / .353 | .425 / .475 |
 | G1S | + structural, normalised, relations | 332.2 (301.4 / 363.0) | .49 / .37 | .362 / .791 / .314 | .379 / .347 |
-| G1S0 | + structural, normalised, alignment only | 356.6 (1 seed) | .31 | .418 / .777 / .347 | .498 / .426 |
+| G1S0 | + structural, normalised, alignment only | **355.3** (356.6 / 354.0) | .31 / .84 | .421 / .764 / .339 | .475 / .411 |
 
 **Full-score graph choice and per-error** (`tools/tn/s7d_eval.py`; graph choice = P(the clean graph beats the corrupted one), full
 score / S alone):
 
-| corruption | G1S s0 | G1S s1 | G1S0 |
-|---|---|---|---|
-| relabel predicate | .54 / .53 | .54 / .58 | .48 / .50 |
-| reverse relation | .62 / .62 | .57 / .62 | .45 / .50 |
-| drop relation | .76 / .79 | .52 / .89 | .51 / .50 |
-| add relation | .29 / .22 | .50 / .13 | .48 / .50 |
-| wrong object class | .82 / .82 | .70 / .69 | .73 / .72 |
-| drop object | .47 / .47 | .56 / .51 | .56 / .50 |
+| corruption | G1S s0 | G1S s1 | G1S0 s0 | G1S0 s1 |
+|---|---|---|---|---|
+| relabel predicate | .54 / .53 | .54 / .58 | .48 / .50 | .52 / .50 |
+| reverse relation | .62 / .62 | .57 / .62 | .45 / .50 | .48 / .50 |
+| drop relation | .76 / .79 | .52 / .89 | .51 / .50 | .50 / .50 |
+| add relation | .29 / .22 | .50 / .13 | .48 / .50 | .56 / .50 |
+| wrong object class | .82 / .82 | .70 / .69 | .73 / .72 | .73 / .76 |
+| drop object | .47 / .47 | .56 / .51 | .56 / .50 | .57 / .62 |
+
+G1S0 seed 1: t2i R@10 full .743, pooled cosine alone .321, structural term alone .437 (γ .84): the alignment readout
+carries most of the retrieval, and the two seeds agree within 2.6 rsum (G1S: 61).
 
 ## 5. What it means
 - **Readout axis.** Replacing the pooled overlap with a contraction of the two diagrams changes what the model can use. The
