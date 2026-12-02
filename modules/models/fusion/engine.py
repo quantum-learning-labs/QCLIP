@@ -425,6 +425,21 @@ class ContrastiveTrainer:
             images, texts = batch_mapper(batch)
             images = images.to(self.device)
 
+            st = getattr(self.image_model, 'struct', None)
+            lit = st is not None and hasattr(st, 'literal_loss')
+            if lit and not st.nce:   # step 8A literal-only: no pooled branch, no contrastive loss
+                loss, _ = st.literal_loss(texts, images); loss = st.weight * loss
+                tick('loss')
+                self.optimizer.zero_grad(set_to_none=True); loss.backward(); tick('backward')
+                if self.grad_clip: self._clip()
+                self.optimizer.step()
+                if self.constraints is not None: self.constraints.apply()
+                if self.ema is not None: self.ema_update()
+                tick('optimizer')
+                if self.tn_stats: self.stat_log.append(self._step_stats())
+                l = loss.item(); epoch_loss += l * images.shape[0]
+                now = time.time(); self.step_log.append((l, now - t_step)); t_step = now; t_ph[0] = time.time()
+                continue
             image_emb = self.image_model(images)
             tick('fwd_image')
             text_emb = self.text_model(texts)
@@ -445,6 +460,8 @@ class ContrastiveTrainer:
                 loss = self.loss_fn(text_emb, image_emb, neg_emb, **swap_kw)
             else:
                 loss = self.loss_fn(text_emb, image_emb)
+            if lit:   # step 8A: + literal pseudo-likelihood
+                loss = loss + st.weight * st.literal_loss(texts, images)[0]
             if getattr(self, 'teacher', None) is not None:
                 loss = loss + self.teacher.loss(batch['idx'].to(self.device), self.loss_fn, text_emb, image_emb)
             tick('loss')
@@ -524,7 +541,11 @@ class MMEvaluator:
         self.abs_scores = not getattr(text_model, 'real_scores', False)   # |<a|b>| unless the model's embeddings are real
 
     def _readout(self, s):
-        return s.abs() if self.abs_scores else s.real
+        r = s.abs() if self.abs_scores else s.real
+        st = getattr(self.image_model, 'struct', None)
+        if st is not None and getattr(st, 'nce', True) is False:   # step 8A literal-only: the pooled branch is untrained, not scored
+            return torch.zeros_like(r)
+        return r
 
     def _score(self, a, b):
         # row-wise score of paired embeddings
@@ -573,7 +594,7 @@ class MMEvaluator:
         # step 7D: gamma * S(caption_k, image_k) for paired lists (diagonal of chunked score matrices)
         st = self.image_model.struct; images = images.to(self.device); out = []
         for j in range(0, len(captions), chunk):
-            out.append(st.logits(captions[j:j + chunk], images[j:j + chunk]).diagonal())
+            out.append(st.eval_logits(captions[j:j + chunk], images[j:j + chunk]).diagonal())
         return torch.cat(out)
 
     @torch.no_grad()
@@ -640,7 +661,7 @@ class MMEvaluator:
         if st is not None:   # step 7D: + gamma * structural score, captions in chunks against every image
             imgs = torch.cat(raw_img).to(self.device)
             for j in range(0, len(raw_txt), 64):
-                similarity[:, j:j + 64] += st.logits(raw_txt[j:j + 64], imgs).T
+                similarity[:, j:j + 64] += st.eval_logits(raw_txt[j:j + 64], imgs).T
         n_imgs, m_txts = similarity.shape
 
         mask = torch.zeros((n_imgs, m_txts), dtype=torch.bool, device=similarity.device)

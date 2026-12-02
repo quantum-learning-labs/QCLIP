@@ -72,6 +72,8 @@ if __name__ == "__main__":
     log_phase("Initializing Model Parameters")
     data_engine.text_init(text_model, pd.concat([compiled_train, compiled_val], ignore_index=True))
     data_engine.image_init(image_model)
+    if hasattr(getattr(image_model, 'struct', None), 'build_vocab'):   # step 8A: literal vocabularies from the train captions
+        print(f"literal vocab: {image_model.struct.build_vocab(compiled_train)}")
     if config['text'].get('word_init') == 'clip' and not args.resume:   # step 5: temporary stand-in, word vectors from CLIP
         from modules.models.text.clip_words import clip_word_vectors
         wb = text_model._word_bank if getattr(text_model, 'word_scale', None) is not None else next(

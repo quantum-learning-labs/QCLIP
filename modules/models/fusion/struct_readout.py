@@ -23,12 +23,13 @@ rel_off (eval): psi = 1 (relations ablated). sc_fn (eval tools): callable(relati
 import math
 from collections import defaultdict
 import numpy as np, torch, torch.nn as nn
-from modules.models.fusion.caption_graph import REGISTRY, caption_graph
+from modules.models.fusion.caption_graph import REGISTRY, MODS, caption_graph
 
 
 class StructReadout(nn.Module):
-    def __init__(self, word_dim, obj_dim, n_pred, rel_dim=32, relations=True, gamma=0.1, form='v2', tie=False):
+    def __init__(self, word_dim, obj_dim, n_pred, rel_dim=32, relations=True, gamma=0.1, form='v2', tie=False, adjectives=False):
         super().__init__()
+        self.adjectives = adjectives   # step 8: noun modifiers ([n, n] words) as unary factors on their noun's object variable
         assert form in ('v2', 'pmi') and (not tie or form == 'pmi')
         self.D, self.relations, self.form, self.tie, self.n_pred = obj_dim, relations, form, tie, n_pred
         self.rel_off, self.sc_fn = False, None
@@ -97,6 +98,11 @@ class StructReadout(nn.Module):
 
     def score_matrix(self, captions, img_vecs):
         """captions: list of (einsum, symbols); img_vecs: [B_i, 1] graph rows -> S [B_c, B_i] (before gamma)."""
+        return self._contract(captions, img_vecs)
+
+    def _contract(self, captions, img_vecs, cav=False):
+        """score_matrix; cav=True also runs the downward pass and returns (S, d) with the cavity quantities of step 8 (see
+        LiteralReadout): full node beliefs, noun unaries, modifier terms and, per triple, the pair mass of each image label."""
         dev = self.q.device
         graphs = [REGISTRY.get(id(s)) for _, s in captions]
         rows = img_vecs[:, 0].round().long().tolist(); Bi = len(rows)
@@ -134,8 +140,9 @@ class StructReadout(nn.Module):
         words, node_cap, ncap = [], [], []
         tri = []   # (child node, parent node, relation word index into words, parent_is_subject)
         depth_of, parent_of = {}, {}
-        node_off = 0; rel_words = []
+        node_off = 0; rel_words = []; cap_off = []; rel_cap = []
         for c, g in enumerate(graphs):
+            cap_off.append(node_off)
             if g is None: g = ([], [])
             nouns, triples = g
             n = len(nouns); ncap.append(n)
@@ -153,12 +160,12 @@ class StructReadout(nn.Module):
                         for v, r_, u_is_subj in adj[u]:
                             if v in seen: continue
                             seen.add(v); depth_of[node_off + v] = depth_of[node_off + u] + 1
-                            tri.append((node_off + v, node_off + u, len(rel_words), u_is_subj)); rel_words.append(r_); nxt.append(v)
+                            tri.append((node_off + v, node_off + u, len(rel_words), u_is_subj)); rel_words.append(r_); rel_cap.append(c); nxt.append(v)
                     frontier = nxt
             node_off += n
         N = node_off; Bc = len(graphs)
         if N == 0:
-            return torch.zeros(Bc, Bi, device=dev)
+            return (torch.zeros(Bc, Bi, device=dev), None) if cav else torch.zeros(Bc, Bi, device=dev)
         Wn = self._word_vecs(words)   # [N, word_dim]
         logphi = torch.einsum('nd,imd->nim', self.U(Wn), Opad) / math.sqrt(self.D)   # [N, Bi, M]
         logb = torch.cat([self.nu.expand(N, Bi, 1), logphi], dim=2).masked_fill(~mask.unsqueeze(0), float('-inf'))
@@ -168,6 +175,13 @@ class StructReadout(nn.Module):
             Wm = Wpad.masked_fill(~mask[:, 1:], float('-inf'))
             norm = torch.logsumexp(torch.cat([torch.zeros(Bi, 1, device=dev), Wm], 1), 1)
             logb = logb + torch.cat([torch.zeros(Bi, 1, device=dev), Wpad], 1).unsqueeze(0) - norm.view(1, Bi, 1)
+        mods = [(cap_off[c] + k, w) for c, (_, s_) in enumerate(captions) for k, w in MODS.get(id(s_), []) if k < ncap[c]] if self.adjectives else []
+        la = None
+        if mods:   # modifier a on noun node n: log factor <U w_a, o_j> / sqrt(D) on objects j >= 1, 0 on the empty object
+            Wa = self._word_vecs([w for _, w in mods])
+            la = torch.cat([torch.zeros(len(mods), Bi, 1, device=dev), torch.einsum('ad,imd->aim', self.U(Wa), Opad) / math.sqrt(self.D)], 2)
+            logb = logb.index_add(0, torch.tensor([n for n, _ in mods], device=dev), la)
+        upm = {}   # depth -> (triples, upward log messages), for the downward pass
         if tri and rel_on:
             if self.sc_fn is not None:
                 sc = self.sc_fn(rel_words).to(dev)
@@ -199,6 +213,7 @@ class StructReadout(nn.Module):
                     val = w * flat.gather(1, ei.unsqueeze(0) * (M + 1) + src)
                     msg = (msg.reshape(len(ts), -1).scatter_add(1, ei.unsqueeze(0) * (M + 1) + tgt, val)).reshape(len(ts), Bi, M + 1)
                 logm = torch.log(msg.clamp_min(1e-30)) + lmax
+                if cav: upm[d] = (ts, logm)
                 logb = logb.index_add(0, pa, logm.masked_fill(~mask.unsqueeze(0), 0.0))
                 continue
             msg = pc.sum(dim=2, keepdim=True).expand(-1, -1, M + 1).clone()   # psi = 1 without an edge
@@ -213,12 +228,186 @@ class StructReadout(nn.Module):
             elif not rel_on:
                 msg = pc.sum(dim=2, keepdim=True).expand(-1, -1, M + 1)
             logm = torch.log(msg.clamp_min(1e-30)) + lmax
+            if cav: upm[d] = (ts, logm)
             logb = logb.index_add(0, pa, logm.masked_fill(~mask.unsqueeze(0), 0.0))
         roots = torch.tensor([u for u in range(N) if depth_of[u] == 0], device=dev)
         rootz = torch.logsumexp(logb.index_select(0, roots), dim=2)   # [R, Bi]
         rc = torch.tensor([node_cap[u] for u in roots.tolist()], device=dev)
         logZ = torch.zeros(Bc, Bi, device=dev).index_add(0, rc, rootz)
-        return logZ / torch.tensor(ncap, device=dev, dtype=logZ.dtype).clamp_min(1).unsqueeze(1)
+        S = logZ / torch.tensor(ncap, device=dev, dtype=logZ.dtype).clamp_min(1).unsqueeze(1)
+        if not cav:
+            return S
+        # ---- step 8: downward pass. full[n] = log of the unnormalised marginal of noun n's object (all factors).
+        assert self.form == 'pmi' or not rel_on, 'cavities: pmi form or relations off'
+        P = self.n_pred; full = logb.clone(); tmass = []
+        def kern(p, ri, src, tgt):   # p [C, Bi, M+1] at the sending node -> message at the receiving node (pmi kernel or 1)
+            C = p.shape[0]; tot = p.sum(2)
+            if not rel_on:
+                return tot.unsqueeze(2).expand(-1, -1, M + 1)
+            pn = psi.index_select(0, ri)[:, 0]
+            msg = (p[:, :, 0] + pn.unsqueeze(1) * (tot - p[:, :, 0])).unsqueeze(2).expand(-1, -1, M + 1).clone(); msg[:, :, 0] = tot
+            if len(ei):
+                w = (psi.index_select(0, ri)[:, ep + 1] - pn.unsqueeze(1)) * ek.unsqueeze(0)
+                val = w * p.reshape(C, -1).gather(1, ei.unsqueeze(0) * (M + 1) + src)
+                msg = msg.reshape(C, -1).scatter_add(1, ei.unsqueeze(0) * (M + 1) + tgt, val).reshape(C, Bi, M + 1)
+            return msg
+        for d in range(1, maxd + 1):
+            if d not in upm: continue
+            ts, logm = upm[d]
+            ch = torch.tensor([t[0] for t in ts], device=dev); pa = torch.tensor([t[1] for t in ts], device=dev)
+            ri = torch.tensor([t[2] for t in ts], device=dev); subj = torch.tensor([t[3] for t in ts], device=dev).unsqueeze(1)
+            out_u = full.index_select(0, pa) - logm   # parent belief without this child's message
+            lo = out_u.amax(dim=2, keepdim=True).clamp_min(-1e30); po = (out_u - lo).exp()
+            psl = torch.where(subj, es.unsqueeze(0), eo.unsqueeze(0)) if len(ei) else None   # parent's slot on each edge
+            csl = torch.where(subj, eo.unsqueeze(0), es.unsqueeze(0)) if len(ei) else None   # child's slot
+            down = kern(po, ri, psl, csl)
+            full = full.index_add(0, ch, (torch.log(down.clamp_min(1e-30)) + lo).masked_fill(~mask.unsqueeze(0), 0.0))
+            if rel_on:   # pair mass per image label of this triple, without its psi: Z(r') ~ A + sum_l W_l psi_r'(l)
+                lc = logb.index_select(0, ch); mc = lc.amax(dim=2, keepdim=True).clamp_min(-1e30); pc = (lc - mc).exp()
+                to, tc, po0, pc0 = po.sum(2), pc.sum(2), po[:, :, 0], pc[:, :, 0]
+                ne = (to - po0) * (tc - pc0); C = len(ts)
+                Wp = torch.zeros(C, Bi * P, device=dev)
+                if len(ei):
+                    val = ek.unsqueeze(0) * po.reshape(C, -1).gather(1, ei.unsqueeze(0) * (M + 1) + psl) * pc.reshape(C, -1).gather(1, ei.unsqueeze(0) * (M + 1) + csl)
+                    Wp = Wp.scatter_add(1, (ei * P + ep).unsqueeze(0).expand(C, -1), val)
+                Wp = Wp.reshape(C, Bi, P)
+                tmass.append((ri, to * tc - ne, torch.cat([(ne - Wp.sum(2)).clamp_min(0).unsqueeze(2), Wp], 2)))
+        unary = torch.cat([self.nu.expand(N, Bi, 1), logphi], dim=2)
+        d = {'rel_cap': rel_cap, 'full': full, 'unary': unary, 'nouns': words, 'node_cap': node_cap, 'mods': mods, 'la': la, 'rel_words': rel_words,
+             'tmass': tmass, 'Opad': Opad, 'mask': mask, 'Bc': Bc, 'Bi': Bi, 'mod_cap': [node_cap[n] for n, _ in mods]}
+        return S, d
 
     def logits(self, captions, img_vecs):
         return self.gamma * self.score_matrix(captions, img_vecs)
+
+    def eval_logits(self, captions, img_vecs):
+        return self.logits(captions, img_vecs)
+
+
+class LiteralReadout(StructReadout):
+    """Step 8A: literal pseudo-likelihood. Each caption word w (head noun, modifier, relation word) is predicted from the image and
+    the rest of the caption, over the same-class alternatives of a fixed vocabulary V_c (most frequent train words of its class):
+        P(w | rest, I) = exp(b_w) Z(c[w <- w], I) / sum_{w' in V_c} exp(b_w') Z(c[w <- w'], I)
+    Z is the readout's tree contraction (StructReadout); substituting one word changes one factor, so all alternatives come from the
+    word's cavity (downward pass): nouns sum_j cav(j) phi(w', j), modifiers likewise, relations A + sum_l W_l psi_w'(l). b_w is a
+    learned unigram prior: a speaker = prior x literal truth; b never enters the literal score.
+    Training loss = mean over the batch's words of -log P(w | rest, I_paired). Retrieval / choice score (literal arms):
+        PMI(c, I) = sum_w [log P(w | rest, I) - log softmax(b)_w]
+    (the image-free speaker's log-probability subtracted: a constant per caption for text->image, the language-prior correction
+    for image->text). Words outside V_c are skipped (coverage reported by vocab_stats)."""
+
+    def __init__(self, *a, k_noun=1024, k_rel=256, k_mod=256, nce=True, weight=1.0, **kw):
+        super().__init__(*a, **kw)
+        self.K = {'n': k_noun, 'r': k_rel, 'a': k_mod}; self.nce, self.weight = bool(nce), float(weight)
+        self.b = nn.ParameterDict({c: nn.Parameter(torch.zeros(k)) for c, k in self.K.items()})
+        self.vocab = {c: [] for c in self.K}; self._vidx = {c: {} for c in self.K}
+
+    def get_extra_state(self):
+        return {'vocab': self.vocab}
+
+    def set_extra_state(self, state):
+        self._set_vocab(state['vocab'])
+
+    def _set_vocab(self, vocab):
+        self.vocab = {c: list(vocab[c]) for c in self.K}; self._vidx = {c: {w: i for i, w in enumerate(v)} for c, v in self.vocab.items()}
+
+    def build_vocab(self, df, min_count=5):
+        from collections import Counter
+        cnt = {c: Counter() for c in self.K}
+        for ss in df['captions_symbols']:
+            for s_ in (ss if ss and isinstance(ss[0], list) else [ss]):
+                g = REGISTRY.get(id(s_))
+                if g is None: continue
+                cnt['n'].update(w for _, w in g[0]); cnt['r'].update(r for _, r, _ in g[1]); cnt['a'].update(w for _, w in MODS.get(id(s_), []))
+        tm = self.text
+        voc = {c: [w for w, k in cnt[c].most_common() if k >= min_count and 'w:' + w in tm.sym_loc][:self.K[c]] for c in self.K}
+        self._set_vocab(voc)
+        tot = {c: sum(cnt[c].values()) for c in self.K}
+        return {c: {'size': len(voc[c]), 'token_coverage': sum(cnt[c][w] for w in voc[c]) / max(1, tot[c])} for c in self.K}
+
+    def _cand(self, c):
+        # vocabulary word vectors [K_c, word_dim] and prior logits [K_c] (padding -inf)
+        v = self.vocab[c]; K = self.K[c]; dev = self.q.device
+        W = self._word_vecs(v) if v else torch.zeros(0, self.U.in_features, device=dev)
+        if len(v) < K: W = torch.cat([W, torch.zeros(K - len(v), W.shape[1], device=dev, dtype=W.dtype)])   # padding (prior -inf)
+        b = self.b[c].masked_fill(torch.arange(K, device=dev) >= len(v), float('-inf'))
+        return W, b
+
+    def _terms(self, d, cols=None, img_chunk=128):
+        """Per-word log P(w | rest, I) and log prior. cols=None: all images -> [n_terms, Bi]; cols (LongTensor per caption): paired
+        image of each caption -> [n_terms]. Returns (logp, logprior, caption index of each term)."""
+        dev = self.q.device; Opad, mask, full = d['Opad'], d['mask'], d['full']; Bi = d['Bi']; out = []
+        # ---- nouns
+        specs = []
+        cav_n = full - d['unary']
+        specs.append(('n', d['nouns'], cav_n, d['node_cap'], self.nu))
+        if d['mods']:
+            nn_ = torch.tensor([n for n, _ in d['mods']], device=dev)
+            specs.append(('a', [w for _, w in d['mods']], full.index_select(0, nn_) - d['la'], d['mod_cap'], None))
+        for cls, words, cav, capi, nu in specs:
+            vidx = self._vidx[cls]; W, b = self._cand(cls)
+            tgt = torch.tensor([vidx.get(w, -1) for w in words], device=dev); keep = (tgt >= 0).nonzero().squeeze(1)
+            if not self.vocab[cls] or not len(keep): continue
+            cav = cav.index_select(0, keep); tgt = tgt.index_select(0, keep); ci = torch.tensor(capi, device=dev).index_select(0, keep)
+            Uw = self.U(W) / math.sqrt(self.D)   # [K, D]
+            e0 = nu if nu is not None else torch.zeros((), device=dev)
+            if cols is not None:   # paired image per term
+                im = cols.index_select(0, ci)
+                cv = cav.gather(1, im.view(-1, 1, 1).expand(-1, 1, cav.shape[2])).squeeze(1)   # [T, M+1]
+                ph = torch.einsum('kd,tmd->tkm', Uw, Opad.index_select(0, im))   # [T, K, M]
+                sc = torch.logsumexp(torch.cat([(cv[:, :1] + e0).unsqueeze(1).expand(-1, ph.shape[1], 1), cv[:, 1:].unsqueeze(1) + ph], 2), 2)   # [T, K]
+                lg = sc + b
+                out.append((lg.gather(1, tgt.view(-1, 1)).squeeze(1) - torch.logsumexp(lg, 1), torch.log_softmax(b, 0)[tgt], ci, cls))
+            else:
+                res = []
+                for i0 in range(0, Bi, img_chunk):
+                    i1 = min(Bi, i0 + img_chunk)
+                    ph = torch.einsum('kd,imd->ikm', Uw, Opad[i0:i1])   # [bi, K, M]
+                    ph = torch.cat([e0.expand(ph.shape[0], ph.shape[1], 1), ph], 2).masked_fill(~mask[i0:i1].unsqueeze(1), float('-inf'))
+                    mp = ph.amax(2, keepdim=True); ep_ = (ph - mp).exp()   # [bi, K, M+1]
+                    cv = cav[:, i0:i1].permute(1, 0, 2); mcv = cv.amax(2, keepdim=True).clamp_min(-1e30); ec = (cv - mcv).exp()   # [bi, T, M+1]
+                    sc = torch.log(torch.bmm(ec, ep_.transpose(1, 2)).clamp_min(1e-30)) + mcv + mp.transpose(1, 2)   # [bi, T, K]
+                    lg = sc + b
+                    res.append((lg.gather(2, tgt.view(1, -1, 1).expand(lg.shape[0], -1, 1)).squeeze(2) - torch.logsumexp(lg, 2)).T)
+                out.append((torch.cat(res, 1), torch.log_softmax(b, 0)[tgt], ci, cls))
+        # ---- relations
+        if d['tmass']:
+            W, b = self._cand('r'); vidx = self._vidx['r']
+            if self.vocab['r']:
+                sc_ = (self.V(W) @ self.q_eff().T).clamp(-20, 20)   # [K, P+1]
+                psiK = (sc_ - torch.logsumexp(sc_ + self.log_prior, dim=1, keepdim=True)).exp()
+                ri = torch.cat([t[0] for t in d['tmass']]); A = torch.cat([t[1] for t in d['tmass']]); Wl = torch.cat([t[2] for t in d['tmass']])
+                tgt = torch.tensor([vidx.get(d['rel_words'][r], -1) for r in ri.tolist()], device=dev); keep = (tgt >= 0).nonzero().squeeze(1)
+                if len(keep):
+                    A, Wl, tgt, ri = A.index_select(0, keep), Wl.index_select(0, keep), tgt.index_select(0, keep), ri.index_select(0, keep)
+                    capr = torch.tensor(d['rel_cap'], device=dev).index_select(0, ri)
+                    if cols is not None:
+                        im = cols.index_select(0, capr)
+                        A = A.gather(1, im.view(-1, 1)); Wl = Wl.gather(1, im.view(-1, 1, 1).expand(-1, 1, Wl.shape[2]))   # [T, 1(, P+1)]
+                    sc = torch.log((A.unsqueeze(2) + torch.einsum('til,kl->tik', Wl, psiK)).clamp_min(1e-30))   # [T, Bi|1, K]
+                    lg = sc + b
+                    lp = lg.gather(2, tgt.view(-1, 1, 1).expand(-1, lg.shape[1], 1)).squeeze(2) - torch.logsumexp(lg, 2)
+                    out.append((lp.squeeze(1) if cols is not None else lp, torch.log_softmax(b, 0)[tgt], capr, 'r'))
+        return out
+
+    def literal_loss(self, captions, img_vecs):
+        """Mean -log P(w | rest, I_k) over the words of caption k with its own image k (the batch diagonal)."""
+        _, d = self._contract(captions, img_vecs, cav=True)
+        if d is None: return torch.zeros((), device=self.q.device), 0
+        terms = self._terms(d, cols=torch.arange(len(captions), device=self.q.device))
+        if not terms: return torch.zeros((), device=self.q.device), 0
+        lp = torch.cat([t[0] for t in terms])
+        return -lp.mean(), len(lp)
+
+    def pmi_matrix(self, captions, img_vecs):
+        """PMI(c, I) for every caption x image: [B_c, B_i]."""
+        S, d = self._contract(captions, img_vecs, cav=True)
+        out = torch.zeros(len(captions), len(img_vecs), device=self.q.device)
+        if d is None: return out
+        for lp, lpr, ci, _ in self._terms(d):
+            out = out.index_add(0, ci, lp - lpr.unsqueeze(1))
+        return out
+
+    def eval_logits(self, captions, img_vecs):
+        # the score added to (nce arm) or replacing (literal-only arm) the pooled readout at evaluation
+        return self.logits(captions, img_vecs) if self.nce else self.pmi_matrix(captions, img_vecs)

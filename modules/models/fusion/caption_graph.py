@@ -45,8 +45,40 @@ def caption_graph(diagram):
     return [(p, words[p]) for p in nouns], triples
 
 
+NONADJ = AUX | {'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'several', 'many', 'some', 'few', 'other',
+                'another', 'each', 'every', 'all', 'both', 'no', 'this', 'these', 'those', 'my', 'our', 'your', 'what', 'any', 'more', 'most'}
+
+def caption_mods(diagram):
+    """Step 8: noun modifiers (adjectives, noun-noun compounds): words of type exactly [n, n] outside NONADJ, attached to the nearest
+    noun reachable through non-noun words, preferring the right (English pre-nominal order). Returns [(noun index, word)], noun index
+    as in caption_graph's noun list."""
+    legs = defaultdict(list)
+    for i, (_, idx, _) in enumerate(diagram):
+        for x in idx: legs[x].append(i)
+    is_noun = [list(t) == ['n'] for _, _, t in diagram]
+    nidx = {p: k for k, p in enumerate(i for i, f in enumerate(is_noun) if f)}
+    out = []
+    for i, (w, idx, t) in enumerate(diagram):
+        if list(t) != ['n', 'n'] or w.lower() in NONADJ: continue
+        dist, seen, q = {}, {i}, deque([(i, 0)])
+        while q:
+            a, d = q.popleft()
+            for x in diagram[a][1]:
+                for j in legs[x]:
+                    if j in seen: continue
+                    seen.add(j)
+                    if is_noun[j]: dist[j] = d + 1
+                    else: q.append((j, d + 1))
+        if not dist: continue
+        right = [p for p in dist if p > i]
+        p = min(right or list(dist), key=lambda p: (dist[p], abs(p - i)))
+        out.append((nidx[p], w))
+    return out
+
+
 # registry: id(compiled symbols list of one caption) -> caption graph; filled by DataEngine.compile_text (vision.struct_readout)
 REGISTRY = {}
+MODS = {}   # step 8: id(symbols) -> caption_mods
 
 def register_frame(df):
     # every '<x>_symbols' column with a matching '<x>_diagram' column: one graph per compiled caption object
@@ -58,7 +90,7 @@ def register_frame(df):
         for syms, diag in zip(df[col], df[dcol]):
             if isinstance(syms, float) or syms is None: continue
             if syms and isinstance(syms[0], list):   # nested: several captions per row
-                for s_, d_ in zip(syms, diag): REGISTRY[id(s_)] = caption_graph(d_); n += 1
+                for s_, d_ in zip(syms, diag): REGISTRY[id(s_)] = caption_graph(d_); MODS[id(s_)] = caption_mods(d_); n += 1
             else:
-                REGISTRY[id(syms)] = caption_graph(diag); n += 1
+                REGISTRY[id(syms)] = caption_graph(diag); MODS[id(syms)] = caption_mods(diag); n += 1
     return n
