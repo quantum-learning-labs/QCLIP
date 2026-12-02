@@ -79,6 +79,7 @@ def caption_mods(diagram):
 # registry: id(compiled symbols list of one caption) -> caption graph; filled by DataEngine.compile_text (vision.struct_readout)
 REGISTRY = {}
 MODS = {}   # step 8: id(symbols) -> caption_mods
+WORDS = {}   # step 8 (captioner control): id(symbols) -> lower-cased word sequence of the diagram
 
 def register_frame(df):
     # every '<x>_symbols' column with a matching '<x>_diagram' column: one graph per compiled caption object
@@ -90,7 +91,7 @@ def register_frame(df):
         for syms, diag in zip(df[col], df[dcol]):
             if isinstance(syms, float) or syms is None: continue
             if syms and isinstance(syms[0], list):   # nested: several captions per row
-                for s_, d_ in zip(syms, diag): REGISTRY[id(s_)] = caption_graph(d_); MODS[id(s_)] = caption_mods(d_); n += 1
+                for s_, d_ in zip(syms, diag): REGISTRY[id(s_)] = caption_graph(d_); MODS[id(s_)] = caption_mods(d_); WORDS[id(s_)] = [w.lower() for w, _, _ in d_]; n += 1
             else:
-                REGISTRY[id(syms)] = caption_graph(diag); MODS[id(syms)] = caption_mods(diag); n += 1
+                REGISTRY[id(syms)] = caption_graph(diag); MODS[id(syms)] = caption_mods(diag); WORDS[id(syms)] = [w.lower() for w, _, _ in diag]; n += 1
     return n
