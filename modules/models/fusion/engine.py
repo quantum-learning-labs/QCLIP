@@ -232,6 +232,11 @@ class RunManager:
                     current_lr = self.scheduler.get_last_lr()[0]
                     mlflow.log_metric("learning_rate", current_lr, step=epoch)
 
+                ve = int(self.config.get('val_every', 1) or 1)   # step 8A: validate every ve epochs (and the last); costly readouts
+                if ve > 1 and (epoch + 1) % ve and epoch != self.config['epochs'] - 1:
+                    self._log_perf(epoch, elapsed_time, len(train_loader.dataset), 0.0); mlflow.log_metric("train_loss", loss, step=epoch)
+                    tqdm.write(f"\nEpoch {epoch:02d} | Loss: {loss:.4f} | no validation (val_every {ve}) | Time: {elapsed_time:.1f}s")
+                    continue
                 if self.trainer.ema is not None: self.trainer.ema_swap()   # validate and save the EMA weights
                 t_eval = time.time()
                 metrics = self.evaluator.eval_set(

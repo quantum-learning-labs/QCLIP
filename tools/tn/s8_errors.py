@@ -25,10 +25,12 @@ ansatz, image_model, text_model, _ = build_experiment(config, DEV)
 de = DataEngine(config, ansatz, DEV)
 tr, va = de.compile_text('train'), de.compile_text('val')
 de.text_init(text_model, pd.concat([tr, va], ignore_index=True))
+de.image_init(image_model)   # soft graphs (REACT): test-image graphs, as benchmark.py
 CheckpointManager.load_model(ck, image_model, text_model, DEV)
 text_model.to(DEV).eval(); image_model.to(DEV).eval()
 te = de.compile_text(split)
 text_model.extend_symbols([v for c in te.columns if c.endswith('_symbols') for v in te[c].tolist() if not isinstance(v, float)], seed=SEED)
+de.precompute_paths(text_model, te)
 if not REGISTRY or not any(id(s) in REGISTRY for ss in te['captions_symbols'][:5] for s in ss):   # pooled models: build graphs here
     register_frame(tr); register_frame(te)
 ev = MMEvaluator(image_model, text_model, DEV)
