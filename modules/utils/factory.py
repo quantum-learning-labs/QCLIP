@@ -103,7 +103,7 @@ def build_experiment(config, device):
                                          [r for r, g in enumerate(image_model.graphs) if g is not None])
             if sr.get('captioner') is not None:   # step 8A control: autoregressive captioner on the same image encoder (replaces the readout)
                 from modules.models.fusion.captioner import CaptionerReadout
-                image_model.struct = CaptionerReadout(v.get('graph_dim', 32), **(sr['captioner'] or {})).to(device)
+                image_model.struct = CaptionerReadout(v.get('graph_dim', 32), n_pred=image_model.n_pred, **(sr['captioner'] or {})).to(device)
 
         text_model = TNModel(out_dim=config['embedding_dim'], engine=config['text'].get('tn_engine', 'grouped'),
                              init=config['text'].get('init', 'glorot'), scale_free=config['text'].get('scale_free', False),

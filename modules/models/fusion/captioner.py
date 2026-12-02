@@ -1,5 +1,6 @@
 """Step 8A control: autoregressive captioner on the same image encoder. The image TN's object leaves o_j (base + crop + class, as
-the literal readout uses) are projected to d and read by a small transformer decoder (cross-attention), which predicts the caption's
+the literal readout uses) are projected to d, plus one token per directed image edge (subject, object, predicate: W [o_s; o_o] +
+q_p, the same relation information the literal readout gets), and read by a small transformer decoder (cross-attention), which predicts the caption's
 words left to right (the words of the stored pregroup diagram, lower-cased; vocabulary = most frequent train words + unk).
 A learned 'null image' token replaces the objects for a fraction null_p of the training captions, so the same decoder also models
 P(c) without an image. Retrieval / choice score = log P(c | I) - log P(c | null) (the language-prior correction; constant per caption
@@ -12,9 +13,10 @@ PAD, BOS, EOS, UNK = 0, 1, 2, 3
 
 
 class CaptionerReadout(nn.Module):
-    def __init__(self, obj_dim, d=256, layers=2, heads=4, vocab=5000, max_len=24, null_p=0.1, weight=1.0, **_):
+    def __init__(self, obj_dim, d=256, layers=2, heads=4, vocab=5000, max_len=24, null_p=0.1, weight=1.0, n_pred=56, edges=True, **_):
         super().__init__()
         self.D, self.d, self.V, self.max_len, self.null_p, self.weight, self.nce = obj_dim, d, vocab, max_len, null_p, float(weight), False
+        self.edges = edges; self.inp_e = nn.Linear(2 * obj_dim, d); self.pred = nn.Embedding(n_pred, d)
         self.inp = nn.Linear(obj_dim, d); self.null = nn.Parameter(torch.randn(1, d) * 0.02); self.img_tok = nn.Parameter(torch.randn(1, d) * 0.02)
         self.emb = nn.Embedding(vocab, d); self.pos = nn.Parameter(torch.randn(max_len + 2, d) * 0.02)
         layer = nn.TransformerDecoderLayer(d, heads, 4 * d, dropout=0.1, batch_first=True, norm_first=True)
@@ -48,16 +50,23 @@ class CaptionerReadout(nn.Module):
         return tok.to(dev)
 
     def _memory(self, img_vecs):
-        # [Bi, M+1, d] (image token + projected objects) and key padding mask [Bi, M+1] (True = pad)
+        # [Bi, 1+M+E, d] (image token, projected objects, edge tokens) and key padding mask (True = pad)
         im = self.image; dev = self.null.device
         rows = img_vecs[:, 0].round().long().tolist(); st = im.obj_start
         n = [st[r + 1] - st[r] for r in rows]; M = max(n) if n else 0
         idx = torch.tensor([j for r in rows for j in range(st[r], st[r + 1])], dtype=torch.long, device=dev)
-        O = self.inp(im._data('x', idx)) if len(idx) else torch.zeros(0, self.d, device=dev)
-        mem = torch.zeros(len(rows), M + 1, self.d, device=dev); pad = torch.ones(len(rows), M + 1, dtype=torch.bool, device=dev)
+        X = im._data('x', idx) if len(idx) else torch.zeros(0, self.D, device=dev)
+        O = self.inp(X)
+        ed = [[e for e in im.rel[r] if e[0] != e[1]] if self.edges else [] for r in rows]; E = max(map(len, ed)) if ed else 0
+        mem = torch.zeros(len(rows), 1 + M + E, self.d, device=dev); pad = torch.ones(len(rows), 1 + M + E, dtype=torch.bool, device=dev)
         mem[:, 0] = self.img_tok; pad[:, 0] = False; o = 0
         for i, k in enumerate(n):
-            mem[i, 1:k + 1] = O[o:o + k]; pad[i, 1:k + 1] = False; o += k
+            mem[i, 1:k + 1] = O[o:o + k]; pad[i, 1:k + 1] = False
+            if ed[i]:
+                s_ = torch.tensor([o + e[0] for e in ed[i]], device=dev); o_ = torch.tensor([o + e[1] for e in ed[i]], device=dev)
+                p_ = torch.tensor([e[2] for e in ed[i]], device=dev)
+                mem[i, 1 + M:1 + M + len(ed[i])] = self.inp_e(torch.cat([X[s_], X[o_]], 1)) + self.pred(p_); pad[i, 1 + M:1 + M + len(ed[i])] = False
+            o += k
         return mem, pad
 
     def _seq_logp(self, tok, mem, pad):

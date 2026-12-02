@@ -10,8 +10,9 @@ class Image:
         self.obj_start = [0]
         for n in nobj: self.obj_start.append(self.obj_start[-1] + n)
         self.X = nn.Parameter(torch.randn(self.obj_start[-1], D))
+        self.rel = [[(0, 1, 2)], [(1, 3, 0), (2, 0, 4), (3, 3, 1)], []]
     def _data(self, kind, rows): return self.X[rows]
-cap = CaptionerReadout(D, d=32, layers=2, heads=4, vocab=20, max_len=10).eval()
+cap = CaptionerReadout(D, d=32, layers=2, heads=4, vocab=20, max_len=10, n_pred=5).eval()
 img = Image([2, 4, 1]); cap.__dict__['image'] = img
 cap.set_extra_state({'vocab': ['w%d' % i for i in range(12)]})
 caps = []

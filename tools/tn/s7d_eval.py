@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from s5e_gap_breakdown_lib import encode
 
 ck, seed = sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0
+MODE = sys.argv[4] if len(sys.argv) > 4 else 'default'   # step 8A: 'pmi' = the literal PMI score alone (LiteralReadout)
 config, DEV, SEED = setup_exp(str(Path(ck).parent / 'config.yaml'))
 ansatz, image_model, text_model, _ = build_experiment(config, DEV)
 de = DataEngine(config, ansatz, DEV)
@@ -32,15 +33,17 @@ caps = [(e, s) for es, ss in zip(te['captions_einsum'], te['captions_symbols']) 
 img_of = np.array([i for i, ss in enumerate(te['captions_symbols']) for _ in ss])
 X = torch.tensor([[float(r)] for r in rows], device=DEV)
 cov = np.mean([len(REGISTRY.get(id(s), ([], []))[1]) > 0 for _, s in caps])
-res = {'ckpt': ck, 'gamma': float(st.gamma), 'coverage_triples': float(cov), 'relations': st.relations}
-print('gamma', res['gamma'], 'coverage', cov, flush=True)
+res = {'ckpt': ck, 'mode': MODE, 'gamma': float(getattr(st, 'gamma', float('nan'))), 'coverage_triples': float(cov), 'relations': getattr(st, 'relations', None)}
+print('gamma', res['gamma'], 'coverage', cov, 'mode', MODE, flush=True)
 
 @torch.no_grad()
 def full_scores(pairs_img=None):
     # pooled cos (captions x images) + gamma S, for all captions vs all test images
     I, C, io, _ = encode(ev, de.get_loader(te, split='coco_psg'), mapper)
     sim = C @ I.T
-    S = torch.cat([st.logits(caps[j:j + 64], X) for j in range(0, len(caps), 64)])
+    if MODE == 'pmi' or getattr(st, 'nce', True) is False: sim = torch.zeros_like(sim)   # literal / captioner arms: pooled branch unscored
+    fn = st.pmi_matrix if MODE == 'pmi' else getattr(st, 'eval_logits', st.logits)
+    S = torch.cat([fn(caps[j:j + 64], X) for j in range(0, len(caps), 64)])
     return sim, S
 def recall(L):
     io = torch.from_numpy(img_of).to(L.device); pos = L.gather(1, io.view(-1, 1))
