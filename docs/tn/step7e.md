@@ -91,6 +91,9 @@ without a readout (B0). 1 seed each; B0S0 reached the 24 h h_rt at epoch 111 of 
 - Retrieval: no lift from the readout on full COCO (313.0 vs 314.4, within seed noise and with fewer epochs). The PSG lift (+15 over
   G1) does not transfer to detected graphs: detection quality (REACT++ objects/gates), not the readout, bounds full-COCO rsum, and
   every REACT++ run stays ~11 below the frozen-CLIP text TN.
+- Truncation check (val mrr_mean, cluster MLflow DBs): B0S0 leads B0 at equal epochs (ep 50 .384 vs .370, ep 110 .420 vs .411) and B0
+  ends at .424 (ep 149). B0S0 learns faster; extrapolated to 150 epochs it would at most match-to-slightly-exceed B0 (~+.005 mrr), so the
+  "no full-COCO lift" verdict holds without a rerun.
 - Compositional benchmarks: noun-to-object alignment buys attribute binding (ARO-Att +.047, SC swap-att +.024; the attribute now
   scores against the object it is aligned to, not the pooled image) and a little SC replace-rel (+.009). It costs SVO (-.019) and
   Winoground text (-.059, n = 400 pairs, SE ~.02): with only alignment, swapped-role captions align to the same objects and the
