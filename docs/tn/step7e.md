@@ -1,6 +1,6 @@
 # Step 7E: centred, generator-tied relation readout; is composition vs recall a trade-off?
 
-**Status: PSG part done (G1SP 2 seeds, G1SC 1 seed, oracle). REACT++ full-COCO port (B0 / B0S0) running on the cluster.**
+**Status: done. PSG part (G1SP 2 seeds, G1SC 1 seed, oracle) and REACT++ full-COCO port (B0 / B0S0, 1 seed each).**
 Code: tn-step7b f50d44f (PMI form, tie, rel_off), 8c2e256 (soft-graph port, oracle tool). Plan: user approval 2026-11-30.
 
 ## 1. Questions
@@ -75,3 +75,34 @@ Graph choice on the structural term alone (P(clean graph beats corrupted)), G1SP
 - **Next (needs approval):** train p(l | r) by maximum likelihood on positive pairs (the image's own predicate between the objects the
   caption nouns align to, under the readout's posterior alignment): positive-only, no negatives, and it targets exactly the part
   retrieval leaves unidentified.
+
+## 6. REACT++ full-COCO port (soft detected graphs, no graph negatives, full benchmark)
+Alignment readout (B0S0) on REACT++ soft graphs (objects = gated leaves, assignment weighted by node gate) against the same recipe
+without a readout (B0). 1 seed each; B0S0 reached the 24 h h_rt at epoch 111 of 150 (best at 110), so it saw ~25% fewer epochs.
+
+| run | best ep | rsum | ARO-Rel | ARO-Att | SVO | SC rel | SC swap-att | Wino txt | SC mean |
+|---|---|---|---|---|---|---|---|---|---|
+| step-5 ltneg s0 (frozen-CLIP text TN ref) | 147 | 325.8 | .575 | .737 | .846 | .452 | .428 | .159 | .503 |
+| step-5 ltneg s1 | 140 | 324.5 | .577 | .713 | .845 | .443 | .422 | .179 | .495 |
+| B1 s0 (REACT++, graph negatives) | 146 | 311.0 | .576 | .705 | .834 | .454 | .474 | .146 | .520 |
+| B0 s0 (REACT++, no negatives, no readout) | 145 | 314.4 | .568 | .705 | .828 | .458 | .475 | .149 | .522 |
+| B0S0 s0 (REACT++, alignment readout) | 110 | 313.0 | .579 | **.752** | .809 | .467 | **.499** | .090 | .524 |
+
+- Retrieval: no lift from the readout on full COCO (313.0 vs 314.4, within seed noise and with fewer epochs). The PSG lift (+15 over
+  G1) does not transfer to detected graphs: detection quality (REACT++ objects/gates), not the readout, bounds full-COCO rsum, and
+  every REACT++ run stays ~11 below the frozen-CLIP text TN.
+- Compositional benchmarks: noun-to-object alignment buys attribute binding (ARO-Att +.047, SC swap-att +.024; the attribute now
+  scores against the object it is aligned to, not the pooled image) and a little SC replace-rel (+.009). It costs SVO (-.019) and
+  Winoground text (-.059, n = 400 pairs, SE ~.02): with only alignment, swapped-role captions align to the same objects and the
+  relation term that would separate them is absent.
+- Relations (pmi, tied) were not ported to REACT++: on PSG they act as edge presence only (section 4) and REACT++ edges are soft and
+  noisier, so the expected gain is below seed noise. Not run (24 h jobs).
+
+## 7. Verdict for the thesis table
+- Readout axis: a joint (alignment) contraction is a better readout than pooled overlap when the image graph is reliable (PSG +15-23
+  rsum), and it improves attribute binding even on detected graphs. Relation identity is not identifiable from retrieval alone
+  (requirement I): oracle identity gives at most +2.4, the learned term encodes edge presence.
+- Composition vs recall is not an intrinsic trade-off here (oracle: correct identity >= controls at every beta); it is a learning /
+  identifiability limit of the contrastive objective.
+- Open (needs approval): positive-only maximum-likelihood training of p(l|r) (identifies relation identity directly), and the
+  pose-group / conceptual-space image models (A/B in the compositional-vision artifact).
