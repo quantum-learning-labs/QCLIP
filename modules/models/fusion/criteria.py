@@ -1,3 +1,4 @@
+import math
 import torch, math, itertools
 import torch.nn as nn
 import torch.nn.functional as F
@@ -18,11 +19,20 @@ def fs_similarity(overlap: torch.Tensor, eps: float) -> torch.Tensor:
     return torch.asin(overlap.clamp(0.0, 1.0 - eps)) / (math.pi / 2)
 
 class BaseInfoNCELoss(nn.Module):
-    def __init__(self, temperature: float = 0.07, label_smoothing: float = 0.0):
+    def __init__(self, temperature: float = 0.07, label_smoothing: float = 0.0, learn_temperature: bool = False):
         super().__init__()
-        self.temperature = temperature
+        # learn_temperature: the logit scale 1/temperature is learned as log_scale (CLIP-style), initialised at 1/temperature
+        # and clamped to <= 100 (CLIP's cap); otherwise the temperature is a fixed float as before
+        self.log_scale = nn.Parameter(torch.tensor(math.log(1.0 / temperature))) if learn_temperature else None
+        self._temperature = temperature
         self.label_smoothing = label_smoothing
         self.cross_entropy = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+
+    @property
+    def temperature(self):
+        if self.log_scale is None:
+            return self._temperature
+        return 1.0 / self.log_scale.clamp(max=math.log(100.0)).exp()
 
     def compute_similarity(self, text_emb: torch.Tensor, image_emb: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError("Subclasses must implement compute_similarity().")
@@ -56,8 +66,8 @@ class InfoNCE(BaseInfoNCELoss):
 
 class FS_InfoNCE(BaseInfoNCELoss):
     # pure states: similarity = 1 - theta / (pi/2), theta = arccos|<t|i>| the Fubini-Study angle (fs_similarity)
-    def __init__(self, temperature: float = 0.07, label_smoothing: float = 0.1, eps: float = 1e-7):
-        super().__init__(temperature=temperature, label_smoothing=label_smoothing)
+    def __init__(self, temperature: float = 0.07, label_smoothing: float = 0.1, eps: float = 1e-7, learn_temperature: bool = False):
+        super().__init__(temperature=temperature, label_smoothing=label_smoothing, learn_temperature=learn_temperature)
         self.eps = eps
 
     def compute_similarity(self, text_emb: torch.Tensor, image_emb: torch.Tensor) -> torch.Tensor:

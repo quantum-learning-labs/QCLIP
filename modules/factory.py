@@ -36,7 +36,7 @@ def build_loss(config):
     if loss_name == 'hs':
         return HS_InfoNCE(label_smoothing=ls, temperature=temp)
     if loss_name == 'fs':
-        return FS_InfoNCE(label_smoothing=ls, temperature=temp)
+        return FS_InfoNCE(label_smoothing=ls, temperature=temp, learn_temperature=config.get('learn_temperature', False))
     if loss_name == 'sigmoid':
         if discard:
             raise ValueError("loss 'sigmoid' is for pure states (text.discard: false)")

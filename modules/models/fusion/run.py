@@ -134,6 +134,9 @@ class RunManager:
                 )
 
                 mlflow.log_metrics(metrics, step=epoch)
+                if getattr(self.trainer.loss_fn, 'log_scale', None) is not None:   # learned temperature
+                    mlflow.log_metric("temperature", float(self.trainer.loss_fn.temperature), step=epoch)
+                    tqdm.write(f"temperature {float(self.trainer.loss_fn.temperature):.4f}")
                 for k, v in grad_norm_dict.items():
                     mlflow.log_metric(f"gradient_norm_{k}", v, step=epoch)
                 metrics_str = " | ".join([f"{k}: {v:.4f}" for k, v in metrics.items()])
