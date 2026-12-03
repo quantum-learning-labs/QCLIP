@@ -24,7 +24,9 @@ config, DEV, SEED = setup_exp(str(Path(ck).parent / 'config.yaml'))
 ansatz, image_model, text_model, _ = build_experiment(config, DEV)
 de = DataEngine(config, ansatz, DEV)
 tr, va = de.compile_text('train'), de.compile_text('val')
-de.text_init(text_model, pd.concat([tr, va], ignore_index=True))
+import os
+if not (os.environ.get('S8_SKIP_TEXTINIT') and hasattr(text_model, 'from_state_dict')):   # benchmark.py skips text_init for TN models
+    de.text_init(text_model, pd.concat([tr, va], ignore_index=True))
 de.image_init(image_model)   # soft graphs (REACT): test-image graphs, as benchmark.py
 CheckpointManager.load_model(ck, image_model, text_model, DEV)
 text_model.to(DEV).eval(); image_model.to(DEV).eval()
@@ -110,6 +112,8 @@ def rk(L):
     neg = torch.ones_like(L, dtype=torch.bool); neg[torch.arange(len(L)), io.index_select(0, R)] = False
     g = ((L > pos) & neg).sum(1).double(); t = ((L == pos) & neg).sum(1).double()
     return {f't2iR{k}': float(((k - g) / (t + 1)).clamp(0, 1).mean()) for k in (1, 5, 10)}
+res['full_t2iR1'] = float((S.argmax(1) == io).float().mean())   # sanity: unrestricted top-1 (benchmark-comparable up to ties)
+res['gold_masked_frac'] = float((~cand.index_select(0, io.index_select(0, R))).float().mean())   # must be 0
 res['restricted_baseline'] = rk(Sr)
 res['content_filtered'] = rk(Sr.masked_fill(~contain, float('-inf')))
 t1 = Sr.argmax(1).cpu().numpy()
