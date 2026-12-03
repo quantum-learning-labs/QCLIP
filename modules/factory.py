@@ -73,7 +73,8 @@ def build_experiment(config, device):
         ansatz = build_ansatz(compiler.get('ansatz', 'custom_v5'), obmap=obmap, layers=compiler['layers'])
         
         if config['vision']['method'] == 'amp':   # the CLIP vector amplitude-encoded (PCA to 2^embedding_qubits if < 512)
-            image_model = FrozenCLIP(in_dim=config.get('image_in_dim', 512), classical=False, pca_dim=2 ** config['embedding_qubits']).to(device)
+            image_model = FrozenCLIP(in_dim=config.get('image_in_dim', 512), classical=False, pca_dim=2 ** config['embedding_qubits'],
+                                     adapter=config['vision'].get('adapter')).to(device)
         else:
             image_model = QuantumFeatureMap(k=config['embedding_qubits'], 
                                             layers=config['vision']['layers'], 
@@ -141,6 +142,8 @@ def build_optimizer(config, text_model, image_model, loss_fn=None):
     quantum_params = list(text_model.parameters()) + list(image_model.params)
     loss_params = list(loss_fn.parameters()) if loss_fn is not None else []   # learned loss scale/bias (sigmoid), at qlr
     classical_params = list(image_model.projector.parameters()) if config['vision']['method'] == 'mlp' else []
+    if getattr(image_model, 'adapter', None) is not None:   # trainable image adapter (vision.adapter)
+        classical_params += list(image_model.adapter.parameters())
     optimizer = torch.optim.Adam(
         [{'params': quantum_params, 'lr': config['qlr']},
          {'params': classical_params, 'lr': config['clr']},

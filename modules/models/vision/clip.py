@@ -42,7 +42,9 @@ class FrozenCLIP(nn.Module):
     # the CLIP image vector itself, no trained parameters. pca_dim (< 512): projected onto the top pca_dim principal
     # components of the training images (fit_pca; centred, fixed, saved in the checkpoint as buffers). classical=False:
     # amplitude-encoded as a state on log2(dim) qubits; classical=True: the vector itself
-    def __init__(self, clip_model = None, classical=True, pca_dim=None, in_dim=512):
+    # adapter='linear': a trainable linear map of the (PCA-projected) vector before encoding, initialised at the identity
+    # (so training starts from the frozen model); its weights are classical parameters (clr)
+    def __init__(self, clip_model = None, classical=True, pca_dim=None, in_dim=512, adapter=None):
         super().__init__()
         self.clip_model = clip_model
         self.params = nn.ParameterList([])
@@ -51,6 +53,14 @@ class FrozenCLIP(nn.Module):
         if self.pca_dim is not None:
             self.register_buffer('pca_mean', torch.zeros(in_dim))
             self.register_buffer('pca_components', torch.zeros(self.pca_dim, in_dim))
+        self.adapter = None
+        if adapter == 'linear':
+            d = self.pca_dim or in_dim
+            self.adapter = nn.Linear(d, d)
+            with torch.no_grad():
+                self.adapter.weight.copy_(torch.eye(d)); self.adapter.bias.zero_()
+        elif adapter is not None:
+            raise ValueError(f'unknown image adapter {adapter}')
 
     @torch.no_grad()
     def fit_pca(self, vectors):
@@ -69,6 +79,8 @@ class FrozenCLIP(nn.Module):
     def forward(self, img_vecs):
         if self.pca_dim is not None:
             img_vecs = (img_vecs - self.pca_mean.to(img_vecs.dtype)) @ self.pca_components.to(img_vecs.dtype).T
+        if self.adapter is not None:
+            img_vecs = self.adapter(img_vecs.to(self.adapter.weight.dtype))
         if self.classical:
             return img_vecs
         else:
