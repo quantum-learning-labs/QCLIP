@@ -41,7 +41,8 @@ negatives are the tested change; the recipe keeps the step-5 v1 swap negatives, 
   - Graph choice is at chance on relations: relabel .55, reverse .51, drop_rel .50, add_rel .55. It is weak on objects: wrong_cls
     .62, drop_obj .58. The captioner hardly reads the graph's edge labels or directions. Its relation gain on SugarCrepe must come
     from somewhere else: the object crop features (which can show the relation visually), or the prior-corrected language model.
-    Cheapest check: evaluate SugarCrepe with every image edge removed.
+    Check (edges removed at evaluation, `benchmark_best_noedge.json`): replace-rel .475 (vs .482), rsum 382.9 (vs 398.9). The edges
+    help recall but not relation wording; the relation gain comes from the object features and the language model.
   - It bypasses the CCG text tensor network entirely: the text side is a left-to-right transformer, and the TN text gradient is 0.
 - **Verdict.** No arm passes everything. No arm reaches reverse ≥ .65: direction is not identified by any of these objectives.
   The captioner passes rsum and replace-rel, but not graph choice. The literal arms pass relabel only.
