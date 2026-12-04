@@ -23,7 +23,7 @@ MAX_B = 32768   # size of the prior-logit vector (all class vocabularies concate
 
 class CavityReadout(nn.Module):
     def __init__(self, word_dim, out_dim, k=512, min_count=5, mask_rate=0.15, null_p=0.1, nce=False, weight=1.0, scale=10.0,
-                 eval_group=24, max_mask=65536, **_):
+                 eval_group=4, max_mask=65536, **_):
         super().__init__()
         self.D, self.out_dim, self.K, self.min_count = word_dim, out_dim, k, min_count
         self.mask_rate, self.null_p, self.nce, self.weight = float(mask_rate), float(null_p), bool(nce), float(weight)

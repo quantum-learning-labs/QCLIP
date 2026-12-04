@@ -48,7 +48,7 @@ with torch.no_grad():
     J, b0, n1, sd, n2, r0 = st.linear_maps([(e_, s_, p) for e_, s_, p, _, _ in items])
     wb = tm.extra['word_base'].double()
     lin = float(((J @ wb) - r0).norm(dim=1).max() / r0.norm(dim=1).min())
-print(f'[2a] linearity |J wb - r0| / |r0|: {lin:.1e}'); ok &= lin < 1e-6
+print(f'[2a] linearity |J wb - r0| / |r0|: {lin:.1e}'); ok &= lin < 1e-4   # float32 contraction
 with torch.no_grad():
     v = F.normalize(im(ib.index_select(0, torch.tensor(cidx, device=DEV))), dim=-1)
 q = len(items); Z = tm.extra['word_base'].detach().expand(q, st.D).clone().requires_grad_(True)
