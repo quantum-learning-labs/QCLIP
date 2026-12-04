@@ -1,0 +1,177 @@
+# Two-slot VQC (qclip): the grid model's two-slot readout with every text component a parametrised qubit circuit.
+# Text (DisCoCirc-style noun wires, no post-selection): noun = 3-qubit state U_n|000>, adjective = 3-qubit unitary on its noun wire,
+#   relation = 6-qubit unitary on the subject (x) object wires. Layers of U3 rotations + a controlled-RZ ring (identity at angle 0).
+# Image: MaskCLIP patch-mean feature -> LayerNorm -> trainable Linear -> 64 complex amplitudes, amplitude-encoded on two 3-qubit
+#   slots |h>. att: s = log |<U_a1 n1 (x) U_a2 n2 | h_sym>|, h_sym = normalised (h + SWAP h); rel: s = log |<R (x (x) y) | h>|.
+#   All states unit norm, so no caption-norm bias. Loss, data, selection and evaluation as grid_model_v3.py.
+import argparse, re, json, time, torch, yaml, pandas as pd, numpy as np
+import torch.nn as nn, torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+from modules.data_pipeline.splits import assign
+
+ap = argparse.ArgumentParser()
+ap.add_argument('--tokens', required=True); ap.add_argument('--data', required=True); ap.add_argument('--out', required=True)
+ap.add_argument('--split_seed', type=int, default=0); ap.add_argument('--seed', type=int, default=0)
+ap.add_argument('--L', type=int, default=3); ap.add_argument('--Lrel', type=int, default=3); ap.add_argument('--feat', default='mean', choices=['mean'])
+ap.add_argument('--param', default='circuit', choices=['circuit', 'free'])   # free: noun = free unit vector, adj/rel = exp(iA) full unitaries
+ap.add_argument('--image', default='general', choices=['general', 'product', 'product2'])   # product: image = t (x) t; product2: t1 (x) t2 (ordered), t in C^8 (grid D1 mean-token form)
+ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--batch', type=int, default=256)
+ap.add_argument('--epochs', type=int, default=40); ap.add_argument('--patience', type=int, default=10)
+ap.add_argument('--tau', type=float, default=0.25); ap.add_argument('--smoke', action='store_true')
+ap.add_argument('--select', default='calibrated', choices=['raw', 'calibrated'])   # v2: select on val calibrated accuracy
+args = ap.parse_args()
+torch.manual_seed(args.seed); np.random.seed(args.seed)
+dev = 'cuda'; CD = torch.complex64
+
+# ---------------- data (same parsing / split / vocabulary rules as patch_probe.py)
+d = pd.read_pickle(f'{args.data}/processed/all.pkl')
+spec = yaml.safe_load(open('configs/data/aro.yaml'))['split']; spec['seed'] = args.split_seed
+d['split'] = assign(d, spec)[0]
+def parse(c, subset):
+    if subset == 'att':
+        m = re.match(r'^the (.+) and the (.+)$', c)
+        if not m: return None
+        out = []
+        for part in m.groups():
+            w = part.split()
+            if len(w) < 2: return None
+            out.append((' '.join(w[:-1]), w[-1]))
+        return ('att', out)
+    m = re.match(r'^the (.+?) (is|are) (.+?) the (.+)$', c)
+    return ('rel', (m.group(1), m.group(3), m.group(4))) if m else None
+for col in ['true_caption', 'false_caption']:
+    d[col + '_p'] = [parse(c, s) for c, s in zip(d[col], d.subset)]
+d = d[d.true_caption_p.notna() & d.false_caption_p.notna()].reset_index(drop=True)
+tok = torch.load(args.tokens); id2row = {int(i): k for k, i in enumerate(tok['ids'].tolist())}
+T = tok['tokens']; NP_, G2, _ = T.shape; W = int(round(G2 ** 0.5)); assert W * W == G2
+T = T.float().mean(1)   # per-image mean patch feature [N, F]
+d['tok'] = d.image_id.map(lambda i: id2row.get(int(i), -1)); d = d[d.tok >= 0].reset_index(drop=True)
+if args.smoke:
+    d = pd.concat([d[d.split == s].head(n) for s, n in [('train', 2048), ('val', 512), ('test', 512)]]).reset_index(drop=True)
+nouns, adjs, rels = {}, {}, {}
+def enc(p):
+    if p[0] == 'att': return ('att', [(adjs.setdefault(a, len(adjs)), nouns.setdefault(n, len(nouns))) for a, n in p[1]])
+    x, r, y = p[1]; return ('rel', (nouns.setdefault(x, len(nouns)), rels.setdefault(r, len(rels)), nouns.setdefault(y, len(nouns))))
+for p_ in d[d.split == 'train'].true_caption_p: enc(p_)
+nv = (len(nouns), len(adjs), len(rels))
+for col in ['true_caption_p', 'false_caption_p']:
+    d[col[:-2] + '_e'] = d[col].map(enc)
+print('rows', d.split.value_counts().to_dict(), 'train vocab nouns/adjs/rels', nv, 'all', (len(nouns), len(adjs), len(rels)), flush=True)
+tr, val, test = d[d.split == 'train'], d[d.split == 'val'], d[d.split == 'test']
+
+# ---------------- model: qubit circuits
+NQ = 3; DIM = 2 ** NQ
+def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
+BITS = {n: bits(n).to(dev) for n in (3, 6)}
+def u3(t):                                                   # t [..., 3] -> [..., 2, 2]
+    th, ph, la = t[..., 0], t[..., 1], t[..., 2]
+    c, s_ = torch.cos(th / 2).to(CD), torch.sin(th / 2).to(CD)
+    e = lambda x: torch.exp(1j * x.to(CD))
+    return torch.stack([torch.stack([c, -e(la) * s_], -1), torch.stack([e(ph) * s_, e(ph + la) * c], -1)], -2)
+def circuit(prm, n):                                         # prm [B, L, n, 4] -> unitary [B, 2^n, 2^n]
+    B, L = prm.shape[:2]; b = BITS[n]; U = None
+    for l in range(L):
+        g = u3(prm[:, l, :, :3]); K = g[:, 0]
+        for q in range(1, n): K = torch.einsum('bij,bkl->bikjl', K, g[:, q]).reshape(B, 2 ** (q + 1), 2 ** (q + 1))
+        ph = (prm[:, l, :, 3][:, None, :] * (b[None] * (torch.roll(b, -1, 1)[None] - 0.5))).sum(-1)   # CRZ ring q -> q+1
+        Ul = torch.exp(1j * ph.to(CD))[:, :, None] * K
+        U = Ul if U is None else Ul @ U
+    return U
+
+class SlotVQC(nn.Module):
+    def __init__(s):
+        super().__init__()
+        if args.param == 'circuit':
+            s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, 4))
+            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ, 4) * 0.01)
+            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ, 4) * 0.01)
+        else:
+            s.noun = nn.Parameter(torch.randn(len(nouns), DIM, 2) / 2 ** 0.5)
+            s.adj = nn.Parameter(torch.randn(len(adjs), DIM, DIM, 2) * 0.01)
+            s.rel = nn.Parameter(torch.randn(len(rels), DIM * DIM, DIM * DIM, 2) * 0.01)
+        s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * {'product': DIM, 'product2': 2 * DIM}.get(args.image, DIM * DIM))
+    def unitary(s, prm, n):
+        if args.param == 'circuit': return circuit(prm, n)
+        A = torch.view_as_complex(prm.contiguous()); A = (A + A.conj().transpose(-1, -2)) / 2
+        return torch.matrix_exp(1j * A)
+    def nstate(s, ids):
+        if args.param == 'circuit': return circuit(s.noun[ids], NQ)[:, :, 0]
+        v = torch.view_as_complex(s.noun[ids].contiguous()); return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
+    def image_H(s, idx):
+        v = torch.view_as_complex(s.img(s.ln(T[idx].to(dev))).reshape(len(idx), -1, 2).contiguous())
+        if args.image == 'product': v = torch.einsum('ia,ib->iab', v, v).reshape(len(idx), -1)
+        if args.image == 'product2': v = torch.einsum('ia,ib->iab', v[:, :DIM], v[:, DIM:]).reshape(len(idx), -1)
+        return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)          # [B, 64] unit
+    def score(s, caps, h):
+        out = torch.zeros(len(caps), h.shape[0], device=h.device)
+        ai = [k for k, c in enumerate(caps) if c[0] == 'att']; ri = [k for k, c in enumerate(caps) if c[0] == 'rel']
+        if ai:
+            H = h.reshape(-1, DIM, DIM); Hs = H + H.transpose(-1, -2)
+            Hs = Hs / Hs.abs().pow(2).sum((-1, -2), keepdim=True).sqrt().clamp_min(1e-12)
+            def NP(j):
+                a = torch.tensor([caps[k][1][j][0] for k in ai], device=dev); n = torch.tensor([caps[k][1][j][1] for k in ai], device=dev)
+                return torch.einsum('cab,cb->ca', s.unitary(s.adj[a], NQ), s.nstate(n))
+            amp = torch.einsum('ca,cb,iab->ci', NP(0).conj(), NP(1).conj(), Hs)
+            out[ai] = torch.log(amp.abs() + 1e-12)
+        if ri:
+            x = torch.tensor([caps[k][1][0] for k in ri], device=dev); r = torch.tensor([caps[k][1][1] for k in ri], device=dev)
+            y = torch.tensor([caps[k][1][2] for k in ri], device=dev)
+            xy = torch.einsum('ca,cb->cab', s.nstate(x), s.nstate(y)).reshape(len(ri), -1)
+            t = torch.einsum('cxy,cy->cx', s.unitary(s.rel[r], 2 * NQ), xy)
+            out[ri] = torch.log(torch.einsum('cx,ix->ci', t.conj(), h).abs() + 1e-12)
+        return out
+
+model = SlotVQC().to(dev)
+print('params', sum(p.numel() for p in model.parameters()), f'param {args.param} image {args.image} L {args.L} Lrel {args.Lrel} qubits text {2*NQ} image {2*NQ}', flush=True)
+opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=0.5, patience=2)
+def feats(rows): return model.image_H(torch.tensor(rows.tok.values))
+
+@torch.no_grad()
+def evaluate(rows, controls=False):
+    model.eval(); res = {}
+    for sub in ['att', 'rel']:
+        r = rows[rows.subset == sub].reset_index(drop=True)
+        if len(r) == 0: continue
+        pos, neg, shp, shn = [], [], [], []
+        perm = torch.randperm(len(r), generator=torch.Generator().manual_seed(0))
+        for a in range(0, len(r), 512):
+            b = r.iloc[a:a + 512]; H = feats(b); Hs = feats(r.iloc[perm[a:a + 512].numpy()])
+            cp, cn = list(b.true_caption_e), list(b.false_caption_e)
+            pos.append(model.score(cp, H).diagonal()); neg.append(model.score(cn, H).diagonal())
+            if controls: shp.append(model.score(cp, Hs).diagonal()); shn.append(model.score(cn, Hs).diagonal())
+        pos, neg = torch.cat(pos), torch.cat(neg)
+        acc = lambda p_, n_: ((p_ > n_).float() + 0.5 * (p_ == n_).float()).mean().item()
+        res[f'{sub}_acc'] = acc(pos, neg)
+        if controls:
+            res[f'{sub}_shuffled'] = acc(torch.cat(shp), torch.cat(shn)); res[f'{sub}_gap'] = res[f'{sub}_acc'] - res[f'{sub}_shuffled']
+            ref = feats(r.sample(min(1024, len(r)), random_state=0))
+            mp = torch.cat([model.score(list(r.true_caption_e.iloc[a:a + 256]), ref).mean(1) for a in range(0, len(r), 256)])
+            mn = torch.cat([model.score(list(r.false_caption_e.iloc[a:a + 256]), ref).mean(1) for a in range(0, len(r), 256)])
+            res[f'{sub}_calibrated'] = acc(pos - mp, neg - mn); res[f'{sub}_prior_only'] = acc(mp, mn)
+    model.train(); return res
+
+best, best_ep, bad, hist = -1, -1, 0, []
+for ep in range(args.epochs):
+    t0 = time.time(); trp = tr.sample(frac=1, random_state=args.seed * 1000 + ep); tot = 0
+    for a in range(0, len(trp) - args.batch + 1, args.batch):
+        b = trp.iloc[a:a + args.batch]; H = feats(b)
+        S = model.score(list(b.true_caption_e), H) / args.tau
+        same = torch.tensor([[ci == cj for cj in b.true_caption] for ci in b.true_caption], device=dev)
+        S = S.masked_fill(same & ~torch.eye(len(b), dtype=torch.bool, device=dev), -1e4)
+        lab = torch.arange(len(b), device=dev)
+        loss = (F.cross_entropy(S, lab) + F.cross_entropy(S.T, lab)) / 2
+        opt.zero_grad(); loss.backward(); opt.step(); tot += loss.item()
+    v = evaluate(val, controls=args.select == 'calibrated')
+    key = 'calibrated' if args.select == 'calibrated' else 'acc'
+    m = (v.get(f'att_{key}', 0) + v.get(f'rel_{key}', 0)) / 2
+    sched.step(m); hist.append({'epoch': ep, 'loss': tot, **v})
+    print(f'ep {ep} loss {tot:.1f} val {v} ({time.time() - t0:.0f}s, peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB)', flush=True)
+    if m > best + 1e-3: best, best_ep, bad = m, ep, 0; torch.save(model.state_dict(), args.out + '.pt')
+    else:
+        bad += 1
+        if bad >= args.patience: break
+model.load_state_dict(torch.load(args.out + '.pt'))
+res = {'best_epoch': best_ep, 'val': evaluate(val, True), 'test': evaluate(test, True), 'args': vars(args), 'history': hist}
+json.dump(res, open(args.out + '.json', 'w'), indent=1)
+print('TEST', res['test'], flush=True)
