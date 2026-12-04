@@ -23,6 +23,7 @@ class CaptionerReadout(nn.Module):
         self.dec = nn.TransformerDecoder(layer, layers); self.ln = nn.LayerNorm(d); self.out = nn.Linear(d, vocab)
         self.vocab = []; self._vidx = {}
         self.text = None; self.image = None
+        self.override = {}   # graph row -> (object rows, relations): graph-choice tools (corrupted graphs), as StructReadout
 
     def get_extra_state(self):
         return {'vocab': self.vocab}
@@ -53,11 +54,13 @@ class CaptionerReadout(nn.Module):
         # [Bi, 1+M+E, d] (image token, projected objects, edge tokens) and key padding mask (True = pad)
         im = self.image; dev = self.null.device
         rows = img_vecs[:, 0].round().long().tolist(); st = im.obj_start
-        n = [st[r + 1] - st[r] for r in rows]; M = max(n) if n else 0
-        idx = torch.tensor([j for r in rows for j in range(st[r], st[r + 1])], dtype=torch.long, device=dev)
+        objs_of = lambda r: list(self.override[r][0]) if r in self.override else list(range(st[r], st[r + 1]))
+        rels_of = lambda r: self.override[r][1] if r in self.override else im.rel[r]
+        n = [len(objs_of(r)) for r in rows]; M = max(n) if n else 0
+        idx = torch.tensor([j for r in rows for j in objs_of(r)], dtype=torch.long, device=dev)
         X = im._data('x', idx) if len(idx) else torch.zeros(0, self.D, device=dev)
         O = self.inp(X)
-        ed = [[e for e in im.rel[r] if e[0] != e[1]] if self.edges else [] for r in rows]; E = max(map(len, ed)) if ed else 0
+        ed = [[e for e in rels_of(r) if e[0] != e[1]] if self.edges else [] for r in rows]; E = max(map(len, ed)) if ed else 0
         mem = torch.zeros(len(rows), 1 + M + E, self.d, device=dev); pad = torch.ones(len(rows), 1 + M + E, dtype=torch.bool, device=dev)
         mem[:, 0] = self.img_tok; pad[:, 0] = False; o = 0
         for i, k in enumerate(n):
