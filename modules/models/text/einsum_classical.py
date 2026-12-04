@@ -10,12 +10,13 @@ from tqdm import tqdm
 import os, zlib, multiprocessing
 import numpy as np
 
-DATA_KINDS = ('x', 'y', 'e', 'u', 'v')   # step 7: data leaves (no parameters; values from TNModel.data_fn, e.g. image-graph node vectors)
+DATA_KINDS = ('x', 'y', 'e', 'u', 'v', 'z')   # step 7: data leaves (no parameters; values from TNModel.data_fn, e.g. image-graph node vectors);
+# 'z': step 8B masked-word leaves of the text TN (add_mask_bank)
 
 def _bank_key(name, shape):
     # banks are keyed by shape; token modifiers ('k:', step 6), predicate modifiers ('m:', step 7) and data leaves ('x:',
     # 'y:', step 7) get their own bank though shaped like other vectors
-    return (name[0],) + tuple(shape) if name[:2] in ('k:', 'm:', 'x:', 'y:', 'e:', 'u:', 'v:') else shape
+    return (name[0],) + tuple(shape) if name[:2] in ('k:', 'm:', 'x:', 'y:', 'e:', 'u:', 'v:', 'z:') else shape
 
 def _is_data(key):
     return isinstance(key[0], str) and key[0] in DATA_KINDS
@@ -108,6 +109,11 @@ class TNModel(nn.Module):
         # data_fn(kind, rows) -> (len(rows), *shape) values of the data leaves 'x:<row>' / 'y:<row>' (bank row = data row)
         self.row_grads = True
         self.data_fn = None
+        # step 8B (cavity readout): _mask_bank = data bank of the masked-word leaves 'z:<i>' (None = off); in text.centre's base pass a
+        # masked slot reads word_base like every word slot. detach_norms: every normalisation (centring norm, LayerNorm std, unit norm)
+        # divides by a detached denominator: same values, and the output is exactly linear in each word vector (cavities)
+        self._mask_bank = None
+        self.detach_norms = False
         self.path_cache = {}
         self.level_cache = {}   # (batched einsum, shapes) -> levelwise plan (precompute_paths)
         self.out_dim: int = out_dim
@@ -498,6 +504,8 @@ class TNModel(nn.Module):
         if hit is not None:
             return hit[1], hit[2]
         key = (einsum_expr, tuple(tuple(d['shape']) for d in tensor_arr))
+        zs = tuple(j for j, d in enumerate(tensor_arr) if d['name'][:2] == 'z:')   # step 8B: masked slots read the mask bank
+        if zs: key = key + (zs,)
         sid = self._struct_ids.get(key)
         if sid is None:
             sid = self._struct_ids[key] = len(self._structs)
@@ -525,6 +533,8 @@ class TNModel(nn.Module):
                 output = (torch.nn.functional.normalize(output, p=2, dim=-1, eps=1e-12)
                           + self.extra['mix'] * torch.nn.functional.normalize(self._bow_vec(batch), p=2, dim=-1, eps=1e-12))
             self._record(output)
+            if self.detach_norms:
+                return self._head_detached(output)
             output = self.norm_head(output)
             return torch.nn.functional.normalize(output, p=2, dim=-1, eps=1e-12)
 
@@ -555,6 +565,27 @@ class TNModel(nn.Module):
         self._record(output)
         output = self.norm_head(output)
         return torch.nn.functional.normalize(output, p=2, dim=-1, eps=1e-12)
+
+    def _head_detached(self, x):
+        # norm_head + unit norm with detached denominators (step 8B): mean subtraction and gain stay linear
+        ln = self.norm_head
+        xc = x - x.mean(-1, keepdim=True)
+        y = xc / (xc.pow(2).mean(-1, keepdim=True) + ln.eps).sqrt().detach()
+        if ln.weight is not None: y = y * ln.weight
+        if getattr(ln, 'bias', None) is not None: y = y + ln.bias
+        return y / y.norm(2, -1, keepdim=True).clamp_min(1e-12).detach()
+
+    def add_mask_bank(self, n, dim):
+        # step 8B: data bank for n masked-word leaves 'z:<i>' (shape (dim,)); values from data_fn('z', rows). Not saved (data leaves)
+        key = ('z', dim)
+        if key not in self.bank_keys:
+            self.bank_shapes.append((dim,)); self.bank_keys.append(key)
+            self.register_parameter(f'bank{len(self.bank_shapes) - 1}', nn.Parameter(torch.empty(0, dim, device=self._bank(0).device)))
+        b = self.bank_keys.index(key)
+        for i in range(n):
+            self.sym_loc.setdefault(f'z:{i}', (b, i))
+        self._mask_bank = b
+        return b
 
     def _bow_forward(self, batch):
         output = self._bow_vec(batch)
@@ -599,7 +630,7 @@ class TNModel(nn.Module):
         base_groups, to_base = defaultdict(list), np.empty(n, dtype=np.int64)
         for sid, items in groups.items():
             kb = self._tok_bank
-            types = [j for j, b in enumerate(self._structs[sid][3]) if b != wb and b != kb]
+            types = [j for j, b in enumerate(self._structs[sid][3]) if b != wb and b != kb and b != self._mask_bank]
             for i, rows in items:
                 key = (sid, tuple(rows[j] for j in types))
                 k = keyed.get(key)
@@ -617,7 +648,28 @@ class TNModel(nn.Module):
         # denominator of 1 (output 0, finite gradient) instead of normalize's eps, whose gradient 1/eps overflowed (NaN run).
         # Identical to normalize(eps=1e-30) for every norm > 1e-30
         nrm = diff.norm(2, -1, keepdim=True)
+        if self.detach_norms: nrm = nrm.detach()
         return diff / torch.where(nrm > 1e-30, nrm, torch.ones_like(nrm))
+
+    def centred_parts(self, groups):
+        # step 8B: the two passes of _centred before they are combined: (real, log scale, base per row, its log scale);
+        # true real output = real * exp(scale) (linear in every word vector), true base term = base * exp(base scale)
+        n = sum(len(items) for items in groups.values())
+        wb, keyed = self._word_bank, {}
+        base_groups, to_base = defaultdict(list), np.empty(n, dtype=np.int64)
+        for sid, items in groups.items():
+            kb = self._tok_bank
+            types = [j for j, b in enumerate(self._structs[sid][3]) if b != wb and b != kb and b != self._mask_bank]
+            for i, rows in items:
+                key = (sid, tuple(rows[j] for j in types))
+                k = keyed.get(key)
+                if k is None:
+                    k = keyed[key] = len(keyed)
+                    base_groups[sid].append((k, rows))
+                to_base[i] = k
+        out, scale = self._levelwise(groups, track=True, base_groups=base_groups)
+        idx = torch.from_numpy(to_base).to(out.device)
+        return out[:n], scale[:n], out[n:].index_select(0, idx), scale[n:].index_select(0, idx)
 
     def _expression(self, struct, tensor_shapes):
         # contraction expression of a structure; path cached without the group size: the batch index is on every
@@ -706,7 +758,7 @@ class TNModel(nn.Module):
         for g, (sid, mat, _) in enumerate(plans):
             base = entries[g][2]
             for j, b in enumerate(self._structs[sid][3]):
-                by_bank['base' if base and b == wb else 'kbase' if base and kb is not None and b == kb else b].append((g, j, mat[:, j]))
+                by_bank['base' if base and (b == wb or (b == self._mask_bank and b is not None)) else 'kbase' if base and kb is not None and b == kb else b].append((g, j, mat[:, j]))
         for b, items in by_bank.items():
             uses = np.concatenate([r for _, _, r in items])
             if b in ('base', 'kbase'):

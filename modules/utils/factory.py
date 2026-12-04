@@ -101,6 +101,9 @@ def build_experiment(config, device):
             image_model.struct.rel_off = bool(sr.get('rel_off', False))
             image_model.struct.set_prior(image_model.obj_start, image_model.rel,
                                          [r for r, g in enumerate(image_model.graphs) if g is not None])
+            if sr.get('cavity') is not None:   # step 8B-1: word prediction on the CCG text TN (cavity readout; replaces the readout)
+                from modules.models.fusion.cavity import CavityReadout
+                image_model.struct = CavityReadout(config['text'].get('word_dim', 128), config['embedding_dim'], **(sr['cavity'] or {})).to(device)
             if sr.get('captioner') is not None:   # step 8A control: autoregressive captioner on the same image encoder (replaces the readout)
                 from modules.models.fusion.captioner import CaptionerReadout
                 image_model.struct = CaptionerReadout(v.get('graph_dim', 32), n_pred=image_model.n_pred, **(sr['captioner'] or {})).to(device)
