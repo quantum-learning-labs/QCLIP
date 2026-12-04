@@ -15,6 +15,7 @@ ap.add_argument('--split_seed', type=int, default=0); ap.add_argument('--seed', 
 ap.add_argument('--L', type=int, default=12); ap.add_argument('--Lverb', type=int, default=12)
 ap.add_argument('--lr', type=float, default=0.01); ap.add_argument('--batch', type=int, default=256)
 ap.add_argument('--epochs', type=int, default=80); ap.add_argument('--patience', type=int, default=15)
+ap.add_argument('--ent', default='crz', choices=['crz', 'crzxx'])   # crzxx: + an XX-rotation ring per layer (non-diagonal, identity at 0)
 ap.add_argument('--tau', type=float, default=0.25)
 ap.add_argument('--feat', default='maskclip', choices=['maskclip', 'pooled', 'both'])   # pooled = v1's CLIP image vector (image_embeddings.pt)
 args = ap.parse_args()
@@ -54,7 +55,7 @@ print('rows', {k: len(v) for k, v in sets.items()}, {k: len(v) for k, v in swaps
       'no-object captions', int((pool.obj.map(w) == '<none>').sum()), flush=True)
 
 # ---------------- model: qubit circuits (as slot_vqc.py)
-NQ = 3; DIM = 2 ** NQ
+NQ = 3; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
 BITS = {n: bits(n).to(dev) for n in (3, 6)}
 def u3(t):
@@ -69,14 +70,19 @@ def circuit(prm, n):
         for q in range(1, n): K = torch.einsum('bij,bkl->bikjl', K, g[:, q]).reshape(B, 2 ** (q + 1), 2 ** (q + 1))
         ph = (prm[:, l, :, 3][:, None, :] * (b[None] * (torch.roll(b, -1, 1)[None] - 0.5))).sum(-1)
         Ul = torch.exp(1j * ph.to(CD))[:, :, None] * K
+        if NP_ENT == 5:                                         # XX ring: prod_q exp(-i a_q/2 X_q X_q+1) (all commute)
+            for q in range(n):
+                a = prm[:, l, q, 4].to(CD); flip = (1 << (n - 1 - q)) | (1 << (n - 1 - (q + 1) % n))
+                perm = torch.arange(2 ** n, device=prm.device) ^ flip
+                Ul = torch.cos(a / 2)[:, None, None] * Ul - 1j * torch.sin(a / 2)[:, None, None] * Ul[:, perm, :]
         U = Ul if U is None else Ul @ U
     return U
 
 class SlotSVO(nn.Module):
     def __init__(s):
         super().__init__()
-        s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, 4))
-        s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ, 4) * 0.01)
+        s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, NP_ENT))
+        s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ, NP_ENT) * 0.01)
         s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * DIM * DIM)
     def image(s, idx):
         v = torch.view_as_complex(s.img(s.ln(T[idx].to(dev))).reshape(len(idx), -1, 2).contiguous())

@@ -12,7 +12,8 @@ from modules.data_pipeline.splits import assign
 ap = argparse.ArgumentParser()
 ap.add_argument('--tokens', required=True); ap.add_argument('--data', required=True); ap.add_argument('--out', required=True)
 ap.add_argument('--split_seed', type=int, default=0); ap.add_argument('--seed', type=int, default=0)
-ap.add_argument('--L', type=int, default=3); ap.add_argument('--Lrel', type=int, default=3); ap.add_argument('--feat', default='mean', choices=['mean'])
+ap.add_argument('--L', type=int, default=3); ap.add_argument('--Lrel', type=int, default=3); ap.add_argument('--feat', default='mean', choices=['mean', 'both'])   # both: + the crop's pooled CLIP vector (crop_embeddings.pt)
+ap.add_argument('--ent', default='crz', choices=['crz', 'crzxx'])   # crzxx: + an XX-rotation ring per layer (non-diagonal, identity at 0)
 ap.add_argument('--param', default='circuit', choices=['circuit', 'free'])   # free: noun = free unit vector, adj/rel = exp(iA) full unitaries
 ap.add_argument('--image', default='general', choices=['general', 'product', 'product2'])   # product: image = t (x) t; product2: t1 (x) t2 (ordered), t in C^8 (grid D1 mean-token form)
 ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--batch', type=int, default=256)
@@ -45,6 +46,10 @@ d = d[d.true_caption_p.notna() & d.false_caption_p.notna()].reset_index(drop=Tru
 tok = torch.load(args.tokens); id2row = {int(i): k for k, i in enumerate(tok['ids'].tolist())}
 T = tok['tokens']; NP_, G2, _ = T.shape; W = int(round(G2 ** 0.5)); assert W * W == G2
 T = T.float().mean(1)   # per-image mean patch feature [N, F]
+if args.feat == 'both':
+    emb = torch.load(f'{args.data}/processed/crop_embeddings.pt')
+    T = torch.cat([T, torch.stack([emb[int(i)].float() if int(i) in emb else torch.zeros(T.shape[1]) for i in tok['ids'].tolist()])], 1)
+print('image feature', args.feat, tuple(T.shape), 'missing pooled', sum(int(i) not in emb for i in tok['ids'].tolist()) if args.feat == 'both' else 0, flush=True)
 d['tok'] = d.image_id.map(lambda i: id2row.get(int(i), -1)); d = d[d.tok >= 0].reset_index(drop=True)
 if args.smoke:
     d = pd.concat([d[d.split == s].head(n) for s, n in [('train', 2048), ('val', 512), ('test', 512)]]).reset_index(drop=True)
@@ -60,7 +65,7 @@ print('rows', d.split.value_counts().to_dict(), 'train vocab nouns/adjs/rels', n
 tr, val, test = d[d.split == 'train'], d[d.split == 'val'], d[d.split == 'test']
 
 # ---------------- model: qubit circuits
-NQ = 3; DIM = 2 ** NQ
+NQ = 3; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
 BITS = {n: bits(n).to(dev) for n in (3, 6)}
 def u3(t):                                                   # t [..., 3] -> [..., 2, 2]
@@ -75,6 +80,11 @@ def circuit(prm, n):                                         # prm [B, L, n, 4] 
         for q in range(1, n): K = torch.einsum('bij,bkl->bikjl', K, g[:, q]).reshape(B, 2 ** (q + 1), 2 ** (q + 1))
         ph = (prm[:, l, :, 3][:, None, :] * (b[None] * (torch.roll(b, -1, 1)[None] - 0.5))).sum(-1)   # CRZ ring q -> q+1
         Ul = torch.exp(1j * ph.to(CD))[:, :, None] * K
+        if NP_ENT == 5:                                         # XX ring: prod_q exp(-i a_q/2 X_q X_q+1) (all commute)
+            for q in range(n):
+                a = prm[:, l, q, 4].to(CD); flip = (1 << (n - 1 - q)) | (1 << (n - 1 - (q + 1) % n))
+                perm = torch.arange(2 ** n, device=prm.device) ^ flip
+                Ul = torch.cos(a / 2)[:, None, None] * Ul - 1j * torch.sin(a / 2)[:, None, None] * Ul[:, perm, :]
         U = Ul if U is None else Ul @ U
     return U
 
@@ -82,9 +92,9 @@ class SlotVQC(nn.Module):
     def __init__(s):
         super().__init__()
         if args.param == 'circuit':
-            s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, 4))
-            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ, 4) * 0.01)
-            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ, 4) * 0.01)
+            s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, NP_ENT))
+            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ, NP_ENT) * 0.01)
+            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ, NP_ENT) * 0.01)
         else:
             s.noun = nn.Parameter(torch.randn(len(nouns), DIM, 2) / 2 ** 0.5)
             s.adj = nn.Parameter(torch.randn(len(adjs), DIM, DIM, 2) * 0.01)
