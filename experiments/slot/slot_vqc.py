@@ -18,11 +18,13 @@ ap.add_argument('--param', default='circuit', choices=['circuit', 'free'])   # f
 ap.add_argument('--image', default='general', choices=['general', 'product', 'product2'])   # product: image = t (x) t; product2: t1 (x) t2 (ordered), t in C^8 (grid D1 mean-token form)
 ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--batch', type=int, default=256)
 ap.add_argument('--epochs', type=int, default=40); ap.add_argument('--patience', type=int, default=10)
-ap.add_argument('--tau', type=float, default=0.25); ap.add_argument('--smoke', action='store_true')
+ap.add_argument('--tau', type=float, default=0.25)
+ap.add_argument('--anc', type=int, default=0)   # post-selected ancilla qubits on adjective and relation circuits (learned caption norm p0, M1); circuit param only
+ap.add_argument('--smoke', action='store_true')
 ap.add_argument('--select', default='calibrated', choices=['raw', 'calibrated'])   # v2: select on val calibrated accuracy
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
-dev = 'cuda'; CD = torch.complex64
+dev = 'cuda' if torch.cuda.is_available() else 'cpu'; CD = torch.complex64
 
 # ---------------- data (same parsing / split / vocabulary rules as patch_probe.py)
 d = pd.read_pickle(f'{args.data}/processed/all.pkl')
@@ -67,7 +69,7 @@ tr, val, test = d[d.split == 'train'], d[d.split == 'val'], d[d.split == 'test']
 # ---------------- model: qubit circuits
 NQ = 3; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
-BITS = {n: bits(n).to(dev) for n in (3, 6)}
+BITS = {n: bits(n).to(dev) for n in (3, 4, 5, 6, 7, 8)}
 def u3(t):                                                   # t [..., 3] -> [..., 2, 2]
     th, ph, la = t[..., 0], t[..., 1], t[..., 2]
     c, s_ = torch.cos(th / 2).to(CD), torch.sin(th / 2).to(CD)
@@ -93,8 +95,8 @@ class SlotVQC(nn.Module):
         super().__init__()
         if args.param == 'circuit':
             s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, NP_ENT))
-            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ, NP_ENT) * 0.01)
-            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ, NP_ENT) * 0.01)
+            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ + args.anc, NP_ENT) * 0.01)
+            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ + args.anc, NP_ENT) * 0.01)
         else:
             s.noun = nn.Parameter(torch.randn(len(nouns), DIM, 2) / 2 ** 0.5)
             s.adj = nn.Parameter(torch.randn(len(adjs), DIM, DIM, 2) * 0.01)
@@ -104,6 +106,10 @@ class SlotVQC(nn.Module):
         if args.param == 'circuit': return circuit(prm, n)
         A = torch.view_as_complex(prm.contiguous()); A = (A + A.conj().transpose(-1, -2)) / 2
         return torch.matrix_exp(1j * A)
+    def apply(s, prm, n, v):                                    # unitary on n wires (+ anc post-selected ancillas starting and ending in |0>)
+        if not args.anc: return torch.einsum('cab,cb->ca', s.unitary(prm, n), v)
+        v = F.pad(v[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(v), -1)
+        return torch.einsum('cab,cb->ca', s.unitary(prm, n + args.anc), v).reshape(len(v), 2 ** n, -1)[:, :, 0]
     def nstate(s, ids):
         if args.param == 'circuit': return circuit(s.noun[ids], NQ)[:, :, 0]
         v = torch.view_as_complex(s.noun[ids].contiguous()); return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
@@ -120,14 +126,14 @@ class SlotVQC(nn.Module):
             Hs = Hs / Hs.abs().pow(2).sum((-1, -2), keepdim=True).sqrt().clamp_min(1e-12)
             def NP(j):
                 a = torch.tensor([caps[k][1][j][0] for k in ai], device=dev); n = torch.tensor([caps[k][1][j][1] for k in ai], device=dev)
-                return torch.einsum('cab,cb->ca', s.unitary(s.adj[a], NQ), s.nstate(n))
+                return s.apply(s.adj[a], NQ, s.nstate(n))
             amp = torch.einsum('ca,cb,iab->ci', NP(0).conj(), NP(1).conj(), Hs)
             out[ai] = torch.log(amp.abs() + 1e-12)
         if ri:
             x = torch.tensor([caps[k][1][0] for k in ri], device=dev); r = torch.tensor([caps[k][1][1] for k in ri], device=dev)
             y = torch.tensor([caps[k][1][2] for k in ri], device=dev)
             xy = torch.einsum('ca,cb->cab', s.nstate(x), s.nstate(y)).reshape(len(ri), -1)
-            t = torch.einsum('cxy,cy->cx', s.unitary(s.rel[r], 2 * NQ), xy)
+            t = s.apply(s.rel[r], 2 * NQ, xy)
             out[ri] = torch.log(torch.einsum('cx,ix->ci', t.conj(), h).abs() + 1e-12)
         return out
 
