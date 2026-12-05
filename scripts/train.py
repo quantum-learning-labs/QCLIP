@@ -153,7 +153,7 @@ if __name__ == "__main__":
     trainer.grad_clip = config.get('grad_clip')   # step 4: global gradient-norm clipping
     if config['text'].get('constraint'):   # step 4: constraints on the TN tensors after every optimiser step
         from modules.models.text.tn_constraints import TNConstraints
-        trainer.constraints = TNConstraints(text_model, config['text']['constraint'], fresh=not args.resume)
+        trainer.constraints = TNConstraints(text_model, config['text']['constraint'], fresh=not (args.resume or args.init_from))   # init_orth only on a fresh model: it rewrote warm-started weights
         print(f"Constraints: {config['text']['constraint']}")
     if config['text'].get('affine') and not args.resume:   # step 5e: slot entries 0 after init (and init_orth)
         text_model.affine_reset_bias()
