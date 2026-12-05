@@ -23,14 +23,14 @@ MAX_B = 32768   # size of the prior-logit vector (all class vocabularies concate
 
 class CavityReadout(nn.Module):
     def __init__(self, word_dim, out_dim, k=512, min_count=5, mask_rate=0.15, null_p=0.1, nce=False, weight=1.0, scale=10.0,
-                 eval_group=4, max_mask=65536, **_):
+                 eval_group=4, max_mask=65536, prior=True, **_):
         super().__init__()
         self.D, self.out_dim, self.K, self.min_count = word_dim, out_dim, k, min_count
         self.mask_rate, self.null_p, self.nce, self.weight = float(mask_rate), float(null_p), bool(nce), float(weight)
         self.eval_group, self.max_mask = eval_group, max_mask
         self.log_scale = nn.Parameter(torch.tensor(math.log(scale)))
         self.v_null = nn.Parameter(torch.randn(out_dim) / math.sqrt(out_dim))
-        self.b = nn.Parameter(torch.zeros(MAX_B))
+        self.b = nn.Parameter(torch.zeros(MAX_B), requires_grad=bool(prior))   # prior false: no unigram escape, b stays 0
         self.vocab = {}; self._off = {}; self._vidx = {}; self._occ = {}
         self.override = {}   # graph-choice tools (unused: the image enters through the image model)
         self.text = None; self.image = None

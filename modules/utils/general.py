@@ -180,6 +180,12 @@ class CheckpointManager:
         if missing or unexpected:
             raise RuntimeError(f"Text weights in {checkpoint_path} do not match the model built from the config: "
                                f"{len(missing)} missing, {len(unexpected)} unexpected (e.g. {(missing + unexpected)[:3]})")
-        image_model.load_state_dict(image_params)
+        if getattr(image_model, 'struct', None) is not None and not any(k.startswith('struct.') for k in image_params):
+            # step 8B warm start: a checkpoint without a readout (e.g. G1) into a model with one; the readout keeps its init
+            missing, unexpected = image_model.load_state_dict(image_params, strict=False)
+            if unexpected or any(not k.startswith('struct.') for k in missing):
+                raise RuntimeError(f"Image weights in {checkpoint_path}: {len(missing)} missing, {len(unexpected)} unexpected")
+        else:
+            image_model.load_state_dict(image_params)
         
         return checkpoint
