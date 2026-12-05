@@ -17,7 +17,13 @@ ap.add_argument('--lr', type=float, default=0.01); ap.add_argument('--batch', ty
 ap.add_argument('--epochs', type=int, default=80); ap.add_argument('--patience', type=int, default=15)
 ap.add_argument('--ent', default='crz', choices=['crz', 'crzxx'])   # crzxx: + an XX-rotation ring per layer (non-diagonal, identity at 0)
 ap.add_argument('--tau', type=float, default=0.25)
-ap.add_argument('--anc', type=int, default=0)   # post-selected ancilla qubits on the verb: caption norm p0 <= 1 = learned caption prior (M1)
+ap.add_argument('--anc_noun', type=int, default=0)   # post-selected ancillas on the noun state circuits too
+ap.add_argument('--sel', default='cal', choices=['cal', 'raw'])   # val selection: (std + swap_full_calibrated)/2 or (std + swap_full)/2
+ap.add_argument('--anc', type=int, default=0)
+ap.add_argument('--wtxt', type=float, default=0.5)  # weight of the caption-choice direction (image -> caption) in InfoNCE; 0.5 = symmetric
+ap.add_argument('--drop', type=float, default=0.0)   # dropout on the image feature (training only)
+ap.add_argument('--wd', type=float, default=0.0)     # weight decay on the image map only (AdamW)
+ap.add_argument('--ens', default='')                 # comma-separated checkpoints (same split): no training, evaluate the mean log-score   # post-selected ancilla qubits on the verb: caption norm p0 <= 1 = learned caption prior (M1)
 ap.add_argument('--feat', default='maskclip', choices=['maskclip', 'pooled', 'both'])   # pooled = v1's CLIP image vector (image_embeddings.pt)
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
@@ -58,7 +64,7 @@ print('rows', {k: len(v) for k, v in sets.items()}, {k: len(v) for k, v in swaps
 # ---------------- model: qubit circuits (as slot_vqc.py)
 NQ = 3; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
-BITS = {n: bits(n).to(dev) for n in (3, 6, 7, 8)}
+BITS = {n: bits(n).to(dev) for n in (3, 4, 5, 6, 7, 8)}
 def u3(t):
     th, ph, la = t[..., 0], t[..., 1], t[..., 2]
     c, s_ = torch.cos(th / 2).to(CD), torch.sin(th / 2).to(CD)
@@ -82,14 +88,14 @@ def circuit(prm, n):
 class SlotSVO(nn.Module):
     def __init__(s):
         super().__init__()
-        s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, NP_ENT))
+        s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
         s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * 0.01)
         s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * DIM * DIM)
     def image(s, idx):
-        v = torch.view_as_complex(s.img(s.ln(T[idx].to(dev))).reshape(len(idx), -1, 2).contiguous())
+        v = torch.view_as_complex(s.img(F.dropout(s.ln(T[idx].to(dev)), args.drop, s.training)).reshape(len(idx), -1, 2).contiguous())
         return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
     def text(s, caps):
-        c = torch.tensor(caps, device=dev); ns = lambda i: circuit(s.noun[i], NQ)[:, :, 0]
+        c = torch.tensor(caps, device=dev); ns = lambda i: circuit(s.noun[i], NQ + args.anc_noun)[:, :, 0].reshape(len(i), DIM, -1)[:, :, 0]
         xy = torch.einsum('ca,cb->cab', ns(c[:, 0]), ns(c[:, 2])).reshape(len(caps), -1)
         if args.anc:                                                # xy (x) |0..0>_anc, verb on 6+anc qubits, keep the anc = 0 branch
             xy = F.pad(xy[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
@@ -100,7 +106,7 @@ class SlotSVO(nn.Module):
 
 model = SlotSVO().to(dev)
 print('params', sum(p.numel() for p in model.parameters()), f'L {args.L} Lverb {args.Lverb}', flush=True)
-opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+opt = torch.optim.AdamW([{'params': [model.noun, model.verb], 'weight_decay': 0.0}, {'params': list(model.ln.parameters()) + list(model.img.parameters()), 'weight_decay': args.wd}], lr=args.lr)
 sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=0.5, patience=2)
 acc = lambda p_, n_: ((p_ > n_).float() + 0.5 * (p_ == n_).float()).mean().item()
 
@@ -112,7 +118,7 @@ def evaluate(split):
         b = d.iloc[a:a + 512]; caps = list(b.cap)
         P.append(model.pair(caps, torch.tensor(b.pi.values))); N.append(model.pair(caps, torch.tensor(b.ni.values)))
     res['std'] = acc(torch.cat(P), torch.cat(N))
-    if args.anc: res['p0_mean'] = torch.cat([model.text(list(d.cap.iloc[k:k + 512])).abs().pow(2).sum(-1) for k in range(0, len(d), 512)]).mean().item()
+    if args.anc or args.anc_noun: res['p0_mean'] = torch.cat([model.text(list(d.cap.iloc[k:k + 512])).abs().pow(2).sum(-1) for k in range(0, len(d), 512)]).mean().item()
     for name in (['val_swap_full'] if split == 'val' else ['swap_full', 'swap95']):
         d = swaps[name]; key = name.replace('val_', '')
         u = sets[split].pi.drop_duplicates(); ref = model.image(torch.tensor(u.sample(min(1024, len(u)), random_state=0).values))
@@ -128,6 +134,18 @@ def evaluate(split):
         res[f'{key}_calibrated'] = acc(pos - mp, neg - mn); res[f'{key}_n'] = len(d)
     model.train(); return res
 
+if args.ens:
+    models = []
+    for p in args.ens.split(','):
+        m_ = SlotSVO().to(dev); m_.load_state_dict(torch.load(p)); m_.eval(); models.append(m_)
+    class Ens(nn.Module):
+        def text(s, caps): return models[0].text(caps)
+        def image(s, idx): return idx                                  # images are evaluated per member
+        def pair(s, caps, idx): return torch.stack([m_.pair(caps, idx) for m_ in models]).mean(0)
+        def score(s, caps, idx): return torch.stack([m_.score(caps, m_.image(idx)) for m_ in models]).mean(0)
+    model = Ens()
+    res = {'ens': args.ens.split(','), 'split_id': record['id'], 'val': evaluate('val'), 'test': evaluate('test'), 'args': vars(args)}
+    json.dump(res, open(args.out + '.json', 'w'), indent=1); print('TEST', res['test'], flush=True); raise SystemExit
 best, best_ep, bad, hist = -1, -1, 0, []
 trd = sets['train']
 for ep in range(args.epochs):
@@ -139,9 +157,9 @@ for ep in range(args.epochs):
                torch.tensor(b.pi.values[:, None] == b.pi.values[None, :], device=dev)
         S = S.masked_fill(same & ~torch.eye(len(b), dtype=torch.bool, device=dev), -1e4)
         lab = torch.arange(len(b), device=dev)
-        loss = (F.cross_entropy(S, lab) + F.cross_entropy(S.T, lab)) / 2
+        loss = (1 - args.wtxt) * F.cross_entropy(S, lab) + args.wtxt * F.cross_entropy(S.T, lab)
         opt.zero_grad(); loss.backward(); opt.step(); tot += loss.item()
-    v = evaluate('val'); m = (v['std'] + v['swap_full_calibrated']) / 2
+    v = evaluate('val'); m = (v['std'] + v['swap_full_calibrated' if args.sel == 'cal' else 'swap_full']) / 2
     sched.step(m); hist.append({'epoch': ep, 'loss': tot, **v})
     print(f'ep {ep} loss {tot:.1f} val {v} ({time.time() - t0:.0f}s)', flush=True)
     if m > best + 1e-3: best, best_ep, bad = m, ep, 0; torch.save(model.state_dict(), args.out + '.pt')

@@ -21,6 +21,7 @@ ap.add_argument('--epochs', type=int, default=40); ap.add_argument('--patience',
 ap.add_argument('--tau', type=float, default=0.25)
 ap.add_argument('--anc', type=int, default=0)   # post-selected ancilla qubits on adjective and relation circuits (learned caption norm p0, M1); circuit param only
 ap.add_argument('--smoke', action='store_true')
+ap.add_argument('--ens', default='')   # comma-separated checkpoints (same split): no training, evaluate the mean log-score (product of registers)
 ap.add_argument('--select', default='calibrated', choices=['raw', 'calibrated'])   # v2: select on val calibrated accuracy
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
@@ -167,6 +168,16 @@ def evaluate(rows, controls=False):
             res[f'{sub}_calibrated'] = acc(pos - mp, neg - mn); res[f'{sub}_prior_only'] = acc(mp, mn)
     model.train(); return res
 
+if args.ens:
+    members = []
+    for p in args.ens.split(','):
+        m_ = SlotVQC().to(dev); m_.load_state_dict(torch.load(p)); m_.eval(); members.append(m_)
+    class Ens(nn.Module):
+        def image_H(s, idx): return idx
+        def score(s, caps, idx): return torch.stack([m_.score(caps, m_.image_H(idx)) for m_ in members]).mean(0)
+    model = Ens()
+    res = {'ens': args.ens.split(','), 'val': evaluate(val, True), 'test': evaluate(test, True), 'args': vars(args)}
+    json.dump(res, open(args.out + '.json', 'w'), indent=1); print('TEST', res['test'], flush=True); raise SystemExit
 best, best_ep, bad, hist = -1, -1, 0, []
 for ep in range(args.epochs):
     t0 = time.time(); trp = tr.sample(frac=1, random_state=args.seed * 1000 + ep); tot = 0
