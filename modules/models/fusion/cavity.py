@@ -160,6 +160,7 @@ class CavityReadout(nn.Module):
             s_lin(u) = gain * C((J u - base) / n1) / (sd * n2),   C = mean subtraction."""
         tm = self.text; D = self.D; dev = self.b.device; self._mask_bank()
         assert tm.centre and tm.engine == 'levelwise', 'cavity eval needs text.centre and the levelwise engine'
+        if not hasattr(tm, '_plans'): tm._plans, tm._struct_ids, tm._structs = {}, {}, []   # before any forward (TNModel.forward)
         n = len(items); per = D + 1
         arrs = [self._masked(s, [p], [g * per + j]) for g, (e, s, p) in enumerate(items) for j in range(per)]
         batch = [(items[g][0], a) for g, a in zip((g for g in range(n) for _ in range(per)), arrs)]
