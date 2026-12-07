@@ -27,6 +27,11 @@ with torch.no_grad():
     V = torch.cat([F.normalize(im(X_[j:j + 128]), dim=-1) for j in range(0, len(X_), 128)])   # [N, out]
     vn = F.normalize(st.v_null, dim=0)
 st._mask_bank(); sc = float(st.log_scale.detach().exp()); N = len(V); OUT = V.shape[1]
+POE = getattr(st, 'poe', False); Vbar = V.double().mean(0, keepdim=True)   # poe: residual centred on the evaluation pool
+with torch.no_grad():   # image spread (collapse check): centred effective rank of the unit image vectors
+    Vc = (V - V.mean(0)).double(); ev = torch.linalg.eigvalsh((Vc.T @ Vc).cpu()).clamp(min=0); ev = ev / ev.sum()
+    eff_rank = float(torch.exp(-(ev[ev > 0] * ev[ev > 0].log()).sum())); mean_norm = float(V.mean(0).norm())
+print(f'poe {POE} | image eff. rank {eff_rank:.2f} | |mean unit image| {mean_norm:.4f}', flush=True)
 PMI = torch.zeros(len(caps), N, device=DEV, dtype=torch.float64); LL = torch.zeros_like(PMI); nw = np.zeros(len(caps), dtype=int)
 Ucache = {}
 def word_U(c):
@@ -55,12 +60,18 @@ for j0 in range(0, len(caps), CH):
         for ci, b, words in items:
             for r, c, t in words:
                 Cv = torch.einsum('od,no->nd', G[:, r, :], V.double())                 # [N, D] cavity for every image
-                Cn = G[:, r, :].T @ vn.double()                                         # [D] null image
-                Cv = F.normalize(Cv, dim=1); Cn = F.normalize(Cn, dim=0)
                 U = word_U(c).double(); bb = st.b[st._off[c]:st._off[c] + len(U)].double()
-                lg = sc * Cv @ U.T + bb                                                 # [N, |V_c|]
-                lp = lg[:, t] - torch.logsumexp(lg, 1)
-                ln = sc * U @ Cn + bb; lpn = ln[t] - torch.logsumexp(ln, 0)
+                if POE:   # 8C fix 1: prior expert (probe feature) + image-centred residual; PMI = log P_poe - log P_prior
+                    pf = F.normalize(G[:, r, :].T @ st.probe.double(), dim=0) @ st.P.detach().double().T
+                    ln = float(st.log_scale0.exp()) * U @ pf + bb; lpn = ln[t] - torch.logsumexp(ln, 0)
+                    Rv = torch.einsum('od,no->nd', G[:, r, :], V.double() - Vbar) / Cv.norm(dim=1, keepdim=True).clamp(min=1e-6)
+                    lg = ln.unsqueeze(0) + sc * Rv @ U.T; lp = lg[:, t] - torch.logsumexp(lg, 1)
+                else:
+                    Cn = G[:, r, :].T @ vn.double()                                     # [D] null image
+                    Cv = F.normalize(Cv, dim=1); Cn = F.normalize(Cn, dim=0)
+                    lg = sc * Cv @ U.T + bb                                             # [N, |V_c|]
+                    lp = lg[:, t] - torch.logsumexp(lg, 1)
+                    ln = sc * U @ Cn + bb; lpn = ln[t] - torch.logsumexp(ln, 0)
                 PMI[ci] += lp - lpn; LL[ci] += lp; nw[ci] += 1
     if j0 % 1600 == 0: print(f'{j0}/{len(caps)}', flush=True)
 def rec(S, io):
@@ -74,7 +85,7 @@ def rec(S, io):
     g = ((ST > best) & ~mask).sum(1).double(); t = ((ST == best) & ~mask).sum(1).double()
     r.update({f'i2tR{k}': float(((k - g) / (t + 1)).clamp(0, 1).mean()) for k in (1, 5, 10)})
     r['rsum'] = 100 * sum(r[f'{d}R{k}'] for d in ('t2i', 'i2t') for k in (1, 5, 10)); return r
-res = {'ckpt': ck, 'n_captions': len(caps), 'n_images': N, 'words_per_caption': float(nw.mean()), 'no_word_frac': float((nw == 0).mean()),
+res = {'ckpt': ck, 'poe': POE, 'image_eff_rank': eff_rank, 'image_mean_norm': mean_norm, 'n_captions': len(caps), 'n_images': N, 'words_per_caption': float(nw.mean()), 'no_word_frac': float((nw == 0).mean()),
        'pmi_sum': rec(PMI, io), 'pmi_mean': rec(PMI / torch.from_numpy(np.maximum(nw, 1)).to(DEV)[:, None], io),
        'll_sum': rec(LL, io), 'paired_logp_per_word': float(LL[torch.arange(len(caps)), torch.from_numpy(io)].sum() / max(nw.sum(), 1)),
        'paired_pmi_per_word': float(PMI[torch.arange(len(caps)), torch.from_numpy(io)].sum() / max(nw.sum(), 1))}

@@ -23,7 +23,7 @@ MAX_B = 32768   # size of the prior-logit vector (all class vocabularies concate
 
 class CavityReadout(nn.Module):
     def __init__(self, word_dim, out_dim, k=512, min_count=5, mask_rate=0.15, null_p=0.1, nce=False, weight=1.0, scale=10.0,
-                 eval_group=4, max_mask=65536, prior=True, detach_image=False, ctx_free=False, **_):
+                 eval_group=4, max_mask=65536, prior=True, detach_image=False, ctx_free=False, poe=False, **_):
         super().__init__()
         self.D, self.out_dim, self.K, self.min_count = word_dim, out_dim, k, min_count
         self.mask_rate, self.null_p, self.nce, self.weight = float(mask_rate), float(null_p), bool(nce), float(weight)
@@ -33,6 +33,16 @@ class CavityReadout(nn.Module):
         self.v_null = nn.Parameter(torch.randn(out_dim) / math.sqrt(out_dim))
         self.b = nn.Parameter(torch.zeros(MAX_B), requires_grad=bool(prior))
         self.ctx_free = bool(ctx_free)   # 8B-2 top-down: every word leaf neutral, each word predicted from image + tree position only   # prior false: no unigram escape, b stays 0
+        # 8C fix 1 (poe): product of experts. log P(w | I, slot) = prior(w | slot) + residual(w, I, slot), softmax over the class vocabulary.
+        #   prior    = exp(log_scale0) <sg(u_w), P normalize(sg(G^T e))> + b_w: tree position (and context) only, through a fixed probe e
+        #              of the detached cavity map G; its own loss trains P, b, log_scale0 only (never the shared TN, words or image).
+        #   residual = exp(log_scale) <u_w, G^T (v_I - mean_batch v) / sg|G^T v_I|>: image-centred, so a constant image gives exactly 0
+        #              and collapse cannot lower the loss; trains the shared TN, word vectors and image encoder.
+        #   loss = CE(sg(prior) + residual) + CE(prior)  (Clark et al. 2019 / RUBi-style bias expert); no null-image replacement.
+        self.poe = bool(poe)
+        if self.poe:
+            self.P = nn.Parameter(torch.eye(word_dim)); self.log_scale0 = nn.Parameter(torch.tensor(math.log(scale)))
+            self.register_buffer('probe', F.normalize(torch.randn(out_dim, generator=torch.Generator().manual_seed(0)), dim=0))
         self.vocab = {}; self._off = {}; self._vidx = {}; self._occ = {}
         self.override = {}   # graph-choice tools (unused: the image enters through the image model)
         self.text = None; self.image = None
@@ -138,8 +148,9 @@ class CavityReadout(nn.Module):
         assert q <= self.max_mask, q
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.detach_image):
             v = F.normalize(self.image(img_vecs.index_select(0, torch.tensor(sel, device=img_vecs.device))), dim=-1)
-        drop = torch.rand(len(sel), device=dev) < self.null_p
-        v = torch.where(drop.unsqueeze(1), F.normalize(self.v_null, dim=0).expand_as(v), v)
+        if not self.poe:
+            drop = torch.rand(len(sel), device=dev) < self.null_p
+            v = torch.where(drop.unsqueeze(1), F.normalize(self.v_null, dim=0).expand_as(v), v)
         Z = tm.extra['word_base'].detach().expand(q, self.D).clone().requires_grad_(True)
         tm.data_fn = lambda kind, rows: Z.index_select(0, rows)
         tm.detach_norms = True
@@ -147,6 +158,8 @@ class CavityReadout(nn.Module):
             s_lin = tm(batch)
         finally:
             tm.detach_norms = False; self._forget([a for _, a in batch])
+        if self.poe:
+            return self._poe_loss(s_lin, Z, v, tgt)
         cav, = torch.autograd.grad((s_lin * v).sum(), Z, create_graph=True)   # [q, D]: the open wire of every masked word
         if self.ctx_free: cav = F.normalize(cav, dim=1)   # all-neutral caption: centred output 0, cavity magnitude undefined -> direction only
         by_cls = defaultdict(list)
@@ -159,6 +172,26 @@ class CavityReadout(nn.Module):
             lp.append(lg.gather(1, t.view(-1, 1)).squeeze(1) - torch.logsumexp(lg, 1))
         lp = torch.cat(lp)
         return -lp.mean(), len(lp)
+
+    def _poe_loss(self, s_lin, Z, v, tgt):
+        dev = self.b.device
+        own, = torch.autograd.grad((s_lin * v.detach()).sum(), Z, retain_graph=True)                       # G^T v_I (scale only)
+        pro, = torch.autograd.grad((s_lin * self.probe.expand_as(v)).sum(), Z, retain_graph=True)          # G^T e (prior feature)
+        res, = torch.autograd.grad((s_lin * (v - v.mean(0, keepdim=True))).sum(), Z, create_graph=True)  # G^T (v_I - vbar)
+        res = res / own.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        pf = F.normalize(pro, dim=1) @ self.P.T
+        by_cls = defaultdict(list)
+        for r, c, t in tgt: by_cls[c].append((r, t))
+        lp, lp0, lpi = [], [], []
+        for c, items in by_cls.items():
+            U = self._word_vecs(self.vocab[c]); o = self._off[c]
+            r = torch.tensor([a for a, _ in items], device=dev); t = torch.tensor([b for _, b in items], device=dev).view(-1, 1)
+            l0 = self.log_scale0.exp() * pf.index_select(0, r) @ U.detach().T + self.b[o:o + len(U)]
+            l1 = l0.detach() + self.log_scale.exp() * res.index_select(0, r) @ U.T
+            lp0.append(l0.gather(1, t).squeeze(1) - torch.logsumexp(l0, 1)); lp.append(l1.gather(1, t).squeeze(1) - torch.logsumexp(l1, 1))
+        lp, lp0 = torch.cat(lp), torch.cat(lp0)
+        self.last_stats = {'ce': -lp.mean().item(), 'ce_prior': -lp0.mean().item(), 'pmi': (lp - lp0).mean().item()}
+        return -(lp.mean() + lp0.mean()), len(lp)
 
     # ---- evaluation
     @torch.no_grad()

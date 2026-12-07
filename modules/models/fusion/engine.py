@@ -434,6 +434,7 @@ class ContrastiveTrainer:
             lit = st is not None and hasattr(st, 'literal_loss')
             if lit and not st.nce:   # step 8A literal-only: no pooled branch, no contrastive loss
                 loss, _ = st.literal_loss(texts, images); loss = st.weight * loss
+                if getattr(st, 'poe', False) and step % 200 == 0: print(f'  step {step} poe {st.last_stats}', flush=True)   # 8C: ce, ce_prior, residual pmi
                 tick('loss')
                 self.optimizer.zero_grad(set_to_none=True); loss.backward(); tick('backward')
                 if self.grad_clip: self._clip()
