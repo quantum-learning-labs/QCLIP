@@ -17,7 +17,8 @@ from modules.utils.general import setup_exp, CheckpointManager
 from modules.data_pipeline.engine import DataEngine
 
 ap = argparse.ArgumentParser(); ap.add_argument('ck'); ap.add_argument('out'); ap.add_argument('--epochs', type=int, default=30)
-ap.add_argument('--set', action='append', default=[])
+ap.add_argument('--set', action='append', default=[]); ap.add_argument('--only', default='')
+ap.add_argument('--proj', action='store_true', help='8D-A: + PCA / random projections of the crops at 32/64/128 dims')
 a = ap.parse_args()
 CAV = "vision.struct_readout={cavity: {mask_rate: 0.15, null_p: 0.1, nce: true, scale: 8.0}}"   # vocabulary / eligible words only
 config, DEV, SEED = setup_exp(str(Path(a.ck).parent / 'config.yaml'), overrides=a.set + [CAV])
@@ -69,6 +70,17 @@ Ftr, Fte = feats(tr_rows), feats(te_rows)
 inputs = {'pooled_lin': (Ftr['pooled'], Fte['pooled']), 'glob_lin': (Ftr['glob'], Fte['glob']),
           'leaves_pool': (setfeat(Ftr['leaves']), setfeat(Fte['leaves'])), 'crops_pool': (setfeat(Ftr['crops']), setfeat(Fte['crops'])),
           'leaves_mix': (pad(Ftr['leaves']), pad(Fte['leaves']))}
+if a.proj:   # 8D-A: is 32 dims the bottleneck? PCA (train crops, CPU eigh) and Gaussian random projections of the raw crops
+    allc = torch.cat(Ftr['crops']); mu = allc.mean(0); C = ((allc - mu).T @ (allc - mu)).double().cpu() / len(allc)
+    ev, evec = torch.linalg.eigh(C); evec = evec.flip(1).float().to(DEV); g = torch.Generator(device='cpu').manual_seed(0)
+    print('crop PCA variance fraction at 32/64/128:', [round(float(ev.flip(0)[:k].sum() / ev.sum()), 3) for k in (32, 64, 128)], flush=True)
+    for k in (32, 64, 128):
+        R = (torch.randn(allc.shape[1], k, generator=g) / k ** 0.5).to(DEV)
+        for nm, M in ((f'pca{k}', evec[:, :k]), (f'rp{k}', R)):
+            ptr = [(o - mu) @ M for o in Ftr['crops']]; pte = [(o - mu) @ M for o in Fte['crops']]
+            inputs[f'crops_{nm}_pool'] = (setfeat(ptr), setfeat(pte))
+            if k == 32: inputs[f'crops_{nm}_mix'] = (pad(ptr), pad(pte))
+if a.only: inputs = {k: v for k, v in inputs.items() if any(s in k for s in a.only.split(','))}
 classes = sorted(st.vocab)
 
 def triples(caps, io):   # per class: image index, target index, caption index

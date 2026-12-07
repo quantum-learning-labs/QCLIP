@@ -23,7 +23,7 @@ MAX_B = 32768   # size of the prior-logit vector (all class vocabularies concate
 
 class CavityReadout(nn.Module):
     def __init__(self, word_dim, out_dim, k=512, min_count=5, mask_rate=0.15, null_p=0.1, nce=False, weight=1.0, scale=10.0,
-                 eval_group=4, max_mask=65536, prior=True, detach_image=False, ctx_free=False, poe=False, **_):
+                 eval_group=4, max_mask=65536, prior=True, detach_image=False, ctx_free=False, poe=False, ar=0, **_):
         super().__init__()
         self.D, self.out_dim, self.K, self.min_count = word_dim, out_dim, k, min_count
         self.mask_rate, self.null_p, self.nce, self.weight = float(mask_rate), float(null_p), bool(nce), float(weight)
@@ -40,6 +40,9 @@ class CavityReadout(nn.Module):
         #              and collapse cannot lower the loss; trains the shared TN, word vectors and image encoder.
         #   loss = CE(sg(prior) + residual) + CE(prior)  (Clark et al. 2019 / RUBi-style bias expert); no null-image replacement.
         self.poe = bool(poe)
+        # 8D-B left-to-right: ar = k > 0 -> k sampled target words per caption, each predicted from the image and the words BEFORE it
+        # (later words neutral); sum over all positions = log P(c | I) by the chain rule (normalised sequence likelihood, not pseudo-likelihood)
+        self.ar = int(ar or 0)
         if self.poe:
             self.P = nn.Parameter(torch.eye(word_dim)); self.log_scale0 = nn.Parameter(torch.tensor(math.log(scale)))
             self.register_buffer('probe', F.normalize(torch.randn(out_dim, generator=torch.Generator().manual_seed(0)), dim=0))
@@ -135,6 +138,13 @@ class CavityReadout(nn.Module):
         for i, (e, s) in enumerate(captions):
             el = self._eligible(e, s)
             if not el: continue
+            if self.ar:   # one copy of the caption per sampled target: target masked, every later word neutral
+                pick = el if self.ar >= len(el) else [el[j] for j in sorted(torch.randperm(len(el))[:self.ar].tolist())]
+                for (p0, c0, t0) in pick:
+                    later = [p for p, d in enumerate(s) if d['name'][:2] == 'w:' and p > p0]
+                    rows = list(range(q, q + 1 + len(later))); q += len(rows)
+                    batch.append((e, self._masked(s, [p0] + later, rows))); sel.append(i); tgt.append((rows[0], c0, t0))
+                continue
             if self.ctx_free:
                 m = el; ep = {p for p, _, _ in el}; rest = [p for p, d in enumerate(s) if d['name'][:2] == 'w:' and p not in ep]
             else:
@@ -161,7 +171,7 @@ class CavityReadout(nn.Module):
         if self.poe:
             return self._poe_loss(s_lin, Z, v, tgt)
         cav, = torch.autograd.grad((s_lin * v).sum(), Z, create_graph=True)   # [q, D]: the open wire of every masked word
-        if self.ctx_free: cav = F.normalize(cav, dim=1)   # all-neutral caption: centred output 0, cavity magnitude undefined -> direction only
+        if self.ctx_free or self.ar: cav = F.normalize(cav, dim=1)   # all-neutral caption: centred output 0, cavity magnitude undefined -> direction only
         by_cls = defaultdict(list)
         for r, c, t in tgt: by_cls[c].append((r, t))
         lp = []
