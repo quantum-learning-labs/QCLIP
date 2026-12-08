@@ -47,6 +47,7 @@ ap.add_argument('--spatial', type=int, default=0)   # K>0: + K learned attention
 ap.add_argument('--dump', action='store_true')   # store per-item swap95 margins (pos-neg, calibrated, prior, caption words) in the test json
 ap.add_argument('--roles', type=float, default=0.0)   # >0: shared subject / object role circuits (3-qubit, --Lrole layers, init scale = this value) on the two noun slots before the verb (TN's A/B factors)
 ap.add_argument('--Lrole', type=int, default=4)
+ap.add_argument('--ema', type=float, default=0.0)   # >0: exponential moving average of all weights (decay per step, TF-style warm-up); val selection, checkpoint and test use the averaged weights (one model, Polyak averaging)
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'; CD = torch.complex64
@@ -305,6 +306,13 @@ if args.ens:
     res = {'ens': args.ens.split(','), 'split_id': record['id'], 'val': evaluate('val'), 'test': evaluate('test'), 'args': vars(args)}
     json.dump(res, open(args.out + '.json', 'w'), indent=1); print('TEST', res['test'], flush=True); raise SystemExit
 best, best_ep, bad, hist = -1, -1, 0, []
+ema, nstep = ({k: v.detach().clone() for k, v in model.state_dict().items()} if args.ema else None), 0
+@torch.no_grad()
+def ema_update():
+    d = min(args.ema, (1 + nstep) / (10 + nstep))
+    for k, v in model.state_dict().items():
+        if v.is_floating_point() or v.is_complex(): ema[k].mul_(d).add_(v.detach(), alpha=1 - d)
+        else: ema[k].copy_(v)
 trd = sets['train']
 for ep in range(args.epochs):
     t0 = time.time(); trp = trd.sample(frac=1, random_state=args.seed * 1000 + ep); tot = 0
@@ -327,10 +335,13 @@ for ep in range(args.epochs):
             hu = model.image(torch.tensor(np.unique(b.pi.values))); G = (hu.conj() @ hu.T).abs().pow(2) if hu.is_complex() else (hu @ hu.T).pow(2)
             loss = loss + args.wunif * torch.log(hu.shape[1] * G.mean())
         opt.zero_grad(); loss.backward(); opt.step(); tot += loss.item()
+        if ema is not None: nstep += 1; ema_update()
+    if ema is not None: cur = {k: v_.detach().clone() for k, v_ in model.state_dict().items()}; model.load_state_dict(ema)
     v = evaluate('val'); m = (v['std'] + v['swap_full_calibrated' if args.sel == 'cal' else 'swap_full']) / 2
     sched.step(m); hist.append({'epoch': ep, 'loss': tot, **v})
     print(f'ep {ep} loss {tot:.1f} val {v} ({time.time() - t0:.0f}s)', flush=True)
     if m > best + 1e-3: best, best_ep, bad = m, ep, 0; torch.save(model.state_dict(), args.out + '.pt')
+    if ema is not None: model.load_state_dict(cur); model.train()
     else:
         bad += 1
         if bad >= args.patience: break
