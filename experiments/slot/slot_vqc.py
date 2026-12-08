@@ -1,3 +1,4 @@
+import math
 # Two-slot VQC (qclip): the grid model's two-slot readout with every text component a parametrised qubit circuit.
 # Text (DisCoCirc-style noun wires, no post-selection): noun = 3-qubit state U_n|000>, adjective = 3-qubit unitary on its noun wire,
 #   relation = 6-qubit unitary on the subject (x) object wires. Layers of U3 rotations + a controlled-RZ ring (identity at angle 0).
@@ -21,8 +22,16 @@ ap.add_argument('--epochs', type=int, default=40); ap.add_argument('--patience',
 ap.add_argument('--tau', type=float, default=0.25)
 ap.add_argument('--anc', type=int, default=0)   # post-selected ancilla qubits on adjective and relation circuits (learned caption norm p0, M1); circuit param only
 ap.add_argument('--smoke', action='store_true')
+ap.add_argument('--kd', default='')   # comma-separated teacher checkpoints (same split): distil their mean log-score (an ensemble) into this model
+ap.add_argument('--nq', type=int, default=3)   # qubits per noun wire (image = 2*nq qubits, 4^nq amplitudes)
+ap.add_argument('--kdw', type=float, default=1.0)   # weight of the distillation KL (softmax over the batch at temperature tau, both directions)
+ap.add_argument('--calloss', type=int, default=0)   # train on calibrated scores: 1 log-domain mean, 2 detached log mean, 3 linear-domain mean (caption's mean over batch images)
+ap.add_argument('--calref', default='val', choices=['val', 'same'])   # calibration reference images: val split (default) or the evaluated split (old)
+ap.add_argument('--R', type=int, default=1)   # registers trained jointly: score = mean log-overlap over R copies (product-state readout)
 ap.add_argument('--ens', default='')   # comma-separated checkpoints (same split): no training, evaluate the mean log-score (product of registers)
 ap.add_argument('--select', default='calibrated', choices=['raw', 'calibrated'])   # v2: select on val calibrated accuracy
+ap.add_argument('--model', default='vqc', choices=['vqc', 'tn'])   # tn: classical control (CP tensors, cosine with a learned d-dim image map)
+ap.add_argument('--d', type=int, default=512); ap.add_argument('--rank', type=int, default=128); ap.add_argument('--tn_born', action='store_true')   # tn_born: score log|cos|
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'; CD = torch.complex64
@@ -46,6 +55,7 @@ def parse(c, subset):
 for col in ['true_caption', 'false_caption']:
     d[col + '_p'] = [parse(c, s) for c, s in zip(d[col], d.subset)]
 d = d[d.true_caption_p.notna() & d.false_caption_p.notna()].reset_index(drop=True)
+_true = set(p for s_, p in zip(d.subset, d.true_caption_p) if s_ == 'rel'); d['attested'] = [s_ == 'rel' and fp in _true for s_, fp in zip(d.subset, d.false_caption_p)]   # rel items whose false caption is a real caption elsewhere: blind baselines are at chance here (.48)
 tok = torch.load(args.tokens); id2row = {int(i): k for k, i in enumerate(tok['ids'].tolist())}
 T = tok['tokens']; NP_, G2, _ = T.shape; W = int(round(G2 ** 0.5)); assert W * W == G2
 T = T.float().mean(1)   # per-image mean patch feature [N, F]
@@ -68,9 +78,9 @@ print('rows', d.split.value_counts().to_dict(), 'train vocab nouns/adjs/rels', n
 tr, val, test = d[d.split == 'train'], d[d.split == 'val'], d[d.split == 'test']
 
 # ---------------- model: qubit circuits
-NQ = 3; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
+NQ = args.nq; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
-BITS = {n: bits(n).to(dev) for n in (3, 4, 5, 6, 7, 8)}
+BITS = {n: bits(n).to(dev) for n in range(1, 2 * NQ + 4)}
 def u3(t):                                                   # t [..., 3] -> [..., 2, 2]
     th, ph, la = t[..., 0], t[..., 1], t[..., 2]
     c, s_ = torch.cos(th / 2).to(CD), torch.sin(th / 2).to(CD)
@@ -91,6 +101,20 @@ def circuit(prm, n):                                         # prm [B, L, n, 4] 
         U = Ul if U is None else Ul @ U
     return U
 
+def circuit_apply(prm, n, psi):                              # = circuit(prm, n) @ psi, gate by gate on states [B, 2^n] (no 2^n x 2^n unitary)
+    B, L = prm.shape[:2]; b = BITS[n]; psi = psi.to(CD)
+    for l in range(L):
+        g = u3(prm[:, l, :, :3])
+        for q in range(n): psi = torch.einsum('bij,bajc->baic', g[:, q], psi.reshape(B, 2 ** q, 2, 2 ** (n - q - 1))).reshape(B, -1)
+        ph = (prm[:, l, :, 3][:, None, :] * (b[None] * (torch.roll(b, -1, 1)[None] - 0.5))).sum(-1)
+        psi = torch.exp(1j * ph.to(CD)) * psi
+        if NP_ENT == 5:
+            for q in range(n):
+                a = prm[:, l, q, 4].to(CD); flip = (1 << (n - 1 - q)) | (1 << (n - 1 - (q + 1) % n))
+                perm = torch.arange(2 ** n, device=prm.device) ^ flip
+                psi = torch.cos(a / 2)[:, None] * psi - 1j * torch.sin(a / 2)[:, None] * psi[:, perm]
+    return psi
+
 class SlotVQC(nn.Module):
     def __init__(s):
         super().__init__()
@@ -108,6 +132,9 @@ class SlotVQC(nn.Module):
         A = torch.view_as_complex(prm.contiguous()); A = (A + A.conj().transpose(-1, -2)) / 2
         return torch.matrix_exp(1j * A)
     def apply(s, prm, n, v):                                    # unitary on n wires (+ anc post-selected ancillas starting and ending in |0>)
+        if args.param == 'circuit':
+            if args.anc: v = F.pad(v[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(v), -1)
+            return circuit_apply(prm, n + args.anc, v).reshape(len(v), 2 ** n, -1)[:, :, 0]
         if not args.anc: return torch.einsum('cab,cb->ca', s.unitary(prm, n), v)
         v = F.pad(v[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(v), -1)
         return torch.einsum('cab,cb->ca', s.unitary(prm, n + args.anc), v).reshape(len(v), 2 ** n, -1)[:, :, 0]
@@ -138,7 +165,40 @@ class SlotVQC(nn.Module):
             out[ri] = torch.log(torch.einsum('cx,ix->ci', t.conj(), h).abs() + 1e-12)
         return out
 
-model = SlotVQC().to(dev)
+class TNARO(nn.Module):   # rel: t = sum_r (A_r.x)(B_r.y) C_r ; att: np = n + sum_r (P_r.n) Q_r per adjective, t = sum_r (S_r.np1)(S_r.np2) U_r (shared, symmetric) ; score = cos(t, image)
+    def __init__(s):
+        super().__init__(); d, R = args.d, args.rank
+        s.noun = nn.Parameter(torch.randn(len(nouns), d) / d ** 0.5)
+        s.rel = nn.Parameter(torch.randn(len(rels), 3, R, d) / d ** 0.5)
+        s.adj = nn.Parameter(torch.randn(len(adjs), 2, R, d) * 0.01)
+        s.andS = nn.Parameter(torch.randn(R, d) / d ** 0.5); s.andU = nn.Parameter(torch.randn(R, d) / d ** 0.5)
+        s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], d)
+    def image_H(s, idx): return F.normalize(s.img(s.ln(T[idx].to(dev))), dim=-1)
+    def text(s, caps):
+        out = torch.zeros(len(caps), args.d, device=dev)
+        ai = [k for k, c in enumerate(caps) if c[0] == 'att']; ri = [k for k, c in enumerate(caps) if c[0] == 'rel']
+        if ai:
+            def NP(j):
+                a = torch.tensor([caps[k][1][j][0] for k in ai], device=dev); n = s.noun[torch.tensor([caps[k][1][j][1] for k in ai], device=dev)]
+                A = s.adj[a]; return n + torch.einsum('cr,crd->cd', torch.einsum('crd,cd->cr', A[:, 0], n), A[:, 1])
+            out[ai] = torch.einsum('cr,rd->cd', (NP(0) @ s.andS.T) * (NP(1) @ s.andS.T), s.andU)
+        if ri:
+            c = torch.tensor([caps[k][1] for k in ri], device=dev); V = s.rel[c[:, 1]]; x, y = s.noun[c[:, 0]], s.noun[c[:, 2]]
+            out[ri] = torch.einsum('cr,cr,crd->cd', torch.einsum('crd,cd->cr', V[:, 0], x), torch.einsum('crd,cd->cr', V[:, 1], y), V[:, 2])
+        return F.normalize(out, dim=-1)
+    def score(s, caps, h): x = s.text(caps) @ h.T; return torch.log(x.abs() + 1e-12) if args.tn_born else x
+
+class Multi(nn.Module):                                         # R registers, one loss on the product readout
+    def __init__(s, R): super().__init__(); s.m = nn.ModuleList([SlotVQC() for _ in range(R)])
+    def image_H(s, idx): return idx
+    def score(s, caps, idx): return torch.stack([m_.score(caps, m_.image_H(idx)) for m_ in s.m]).mean(0)
+model = (TNARO() if args.model == 'tn' else Multi(args.R) if args.R > 1 else SlotVQC()).to(dev)
+teacher = []
+if args.kd:
+    for p in args.kd.split(','):
+        t_ = SlotVQC().to(dev); t_.load_state_dict(torch.load(p)); t_.eval(); [q.requires_grad_(False) for q in t_.parameters()]; teacher.append(t_)
+    print('KD teacher', len(teacher), 'members, weight', args.kdw, flush=True)
+kl = lambda s_, t_: F.kl_div(F.log_softmax(s_, -1), F.log_softmax(t_, -1), log_target=True, reduction='batchmean')
 print('params', sum(p.numel() for p in model.parameters()), f'param {args.param} image {args.image} L {args.L} Lrel {args.Lrel} qubits text {2*NQ} image {2*NQ}', flush=True)
 opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=0.5, patience=2)
@@ -160,12 +220,15 @@ def evaluate(rows, controls=False):
         pos, neg = torch.cat(pos), torch.cat(neg)
         acc = lambda p_, n_: ((p_ > n_).float() + 0.5 * (p_ == n_).float()).mean().item()
         res[f'{sub}_acc'] = acc(pos, neg)
+        if sub == 'rel': am = torch.tensor(r.attested.values, dtype=torch.bool, device=pos.device); res['rel_attested_acc'] = acc(pos[am], neg[am]); res['rel_attested_n'] = int(am.sum())
         if controls:
             res[f'{sub}_shuffled'] = acc(torch.cat(shp), torch.cat(shn)); res[f'{sub}_gap'] = res[f'{sub}_acc'] - res[f'{sub}_shuffled']
-            ref = feats(r.sample(min(1024, len(r)), random_state=0))
+            rr = val[val.subset == sub].reset_index(drop=True) if args.calref == 'val' else r
+            ref = feats(rr.sample(min(1024, len(rr)), random_state=0)); res['calref'] = args.calref
             mp = torch.cat([model.score(list(r.true_caption_e.iloc[a:a + 256]), ref).mean(1) for a in range(0, len(r), 256)])
             mn = torch.cat([model.score(list(r.false_caption_e.iloc[a:a + 256]), ref).mean(1) for a in range(0, len(r), 256)])
             res[f'{sub}_calibrated'] = acc(pos - mp, neg - mn); res[f'{sub}_prior_only'] = acc(mp, mn)
+            if sub == 'rel': res['rel_attested_calibrated'] = acc((pos - mp)[am], (neg - mn)[am]); res['rel_attested_prior_only'] = acc(mp[am], mn[am]); res['rel_attested_shuffled'] = acc(torch.cat(shp)[am], torch.cat(shn)[am])
     model.train(); return res
 
 if args.ens:
@@ -184,10 +247,16 @@ for ep in range(args.epochs):
     for a in range(0, len(trp) - args.batch + 1, args.batch):
         b = trp.iloc[a:a + args.batch]; H = feats(b)
         S = model.score(list(b.true_caption_e), H) / args.tau
+        if args.calloss == 1: S = S - S.mean(1, keepdim=True)   # calibrated loss: remove each caption's mean log-score over the batch images (its image-independent prior)
+        elif args.calloss == 2: S = S - S.mean(1, keepdim=True).detach()   # same, prior treated as a constant (no gradient through the mean)
+        elif args.calloss == 3: S = S - (0.5 * (torch.logsumexp(2 * S * args.tau, 1, keepdim=True) - math.log(S.shape[1]))) / args.tau   # linear domain: log sqrt(mean_i |<c|i>|^2)
         same = torch.tensor([[ci == cj for cj in b.true_caption] for ci in b.true_caption], device=dev)
-        S = S.masked_fill(same & ~torch.eye(len(b), dtype=torch.bool, device=dev), -1e4)
+        msk = same & ~torch.eye(len(b), dtype=torch.bool, device=dev); S = S.masked_fill(msk, -1e4)
+        if teacher:
+            with torch.no_grad(): St = (torch.stack([t_.score(list(b.true_caption_e), t_.image_H(torch.tensor(b.tok.values))) for t_ in teacher]).mean(0) / args.tau).masked_fill(msk, -1e4)
         lab = torch.arange(len(b), device=dev)
         loss = (F.cross_entropy(S, lab) + F.cross_entropy(S.T, lab)) / 2
+        if teacher: loss = loss + args.kdw * (kl(S, St) + kl(S.T, St.T)) / 2
         opt.zero_grad(); loss.backward(); opt.step(); tot += loss.item()
     v = evaluate(val, controls=args.select == 'calibrated')
     key = 'calibrated' if args.select == 'calibrated' else 'acc'
