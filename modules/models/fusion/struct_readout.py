@@ -27,8 +27,12 @@ from modules.models.fusion.caption_graph import REGISTRY, MODS, caption_graph
 
 
 class StructReadout(nn.Module):
-    def __init__(self, word_dim, obj_dim, n_pred, rel_dim=32, relations=True, gamma=0.1, form='v2', tie=False, adjectives=False):
+    def __init__(self, word_dim, obj_dim, n_pred, rel_dim=32, relations=True, gamma=0.1, form='v2', tie=False, adjectives=False, pos_ml=0.0):
         super().__init__()
+        # step 9: positive-only maximum likelihood of p(l | r). On a positive pair, d S / d theta_rel = E_posterior[d log psi] =
+        # E_posterior[d log p(l | r)] (pi fixed), so pos_ml * (-mean diag S) with its gradient restricted to the relation
+        # parameters is the posterior-weighted (EM-style) likelihood of the image predicate label given the caption relation word.
+        self.pos_ml, self._S = float(pos_ml or 0.0), None
         self.adjectives = adjectives   # step 8: noun modifiers ([n, n] words) as unary factors on their noun's object variable
         assert form in ('v2', 'pmi') and (not tie or form == 'pmi')
         self.D, self.relations, self.form, self.tie, self.n_pred = obj_dim, relations, form, tie, n_pred
@@ -278,7 +282,12 @@ class StructReadout(nn.Module):
         return S, d
 
     def logits(self, captions, img_vecs):
-        return self.gamma * self.score_matrix(captions, img_vecs)
+        S = self.score_matrix(captions, img_vecs); self._S = S
+        return self.gamma * S
+
+    def rel_params(self):
+        ps = [self.V.weight] + ([self.Wt.weight] if self.tie else [self.q]) + ([self.q_none] if self.form == 'pmi' else [])
+        return ps
 
     def eval_logits(self, captions, img_vecs):
         return self.logits(captions, img_vecs)

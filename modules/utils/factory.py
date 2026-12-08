@@ -97,7 +97,7 @@ def build_experiment(config, device):
             cls, extra = (LiteralReadout, {k: lit[k] for k in ('nce', 'weight', 'k_noun', 'k_rel', 'k_mod') if k in lit}) if lit else (StructReadout, {})
             image_model.struct = cls(config['text'].get('word_dim', 128), v.get('graph_dim', 32), image_model.n_pred,
                                      relations=sr.get('relations', True), gamma=sr.get('gamma', 0.1),
-                                     form=sr.get('form', 'v2'), tie=sr.get('tie', False), adjectives=sr.get('adjectives', False), **extra).to(device)
+                                     form=sr.get('form', 'v2'), tie=sr.get('tie', False), adjectives=sr.get('adjectives', False), pos_ml=sr.get('pos_ml', 0.0), **extra).to(device)
             image_model.struct.rel_off = bool(sr.get('rel_off', False))
             image_model.struct.set_prior(image_model.obj_start, image_model.rel,
                                          [r for r, g in enumerate(image_model.graphs) if g is not None])

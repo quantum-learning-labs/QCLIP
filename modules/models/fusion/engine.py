@@ -461,6 +461,7 @@ class ContrastiveTrainer:
             st = getattr(self.image_model, 'struct', None)
             if st is not None:   # step 7D: structural readout logits for the batch (and the swapped captions)
                 swap_kw['extra_logits'] = st.logits(texts, images)
+                S_pos = st._S.diagonal() if getattr(st, 'pos_ml', 0) else None   # step 9: positive-only ML of p(l | r)
                 if 'neg_text_emb' in swap_kw: swap_kw['extra_neg_logits'] = st.logits(batch['swap_caption'], images)
             if neg_emb is not None or swap_kw:
                 loss = self.loss_fn(text_emb, image_emb, neg_emb, **swap_kw)
@@ -471,8 +472,15 @@ class ContrastiveTrainer:
             if getattr(self, 'teacher', None) is not None:
                 loss = loss + self.teacher.loss(batch['idx'].to(self.device), self.loss_fn, text_emb, image_emb)
             tick('loss')
+            pml = None
+            if st is not None and getattr(st, 'pos_ml', 0) and not lit:
+                rp = st.rel_params()
+                pml = torch.autograd.grad(-S_pos.mean(), rp, retain_graph=True, allow_unused=True)
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            if pml is not None:
+                for p_, g_ in zip(rp, pml):
+                    if g_ is not None: p_.grad = st.pos_ml * g_ if p_.grad is None else p_.grad + st.pos_ml * g_
             tick('backward')
 
             if self.grad_clip:
