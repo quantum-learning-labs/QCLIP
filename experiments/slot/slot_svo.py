@@ -36,7 +36,7 @@ ap.add_argument('--drop', type=float, default=0.0)   # dropout on the image feat
 ap.add_argument('--wd', type=float, default=0.0)     # weight decay on the image map only (AdamW)
 ap.add_argument('--ens', default='')                 # comma-separated checkpoints (same split): no training, evaluate the mean log-score   # post-selected ancilla qubits on the verb: caption norm p0 <= 1 = learned caption prior (M1)
 ap.add_argument('--wunif', type=float, default=0.0)   # image spread: + wunif * log(D * tr(rho^2)), rho = mean batch image state (0 iff maximally mixed; Renyi-2 uniformity)
-ap.add_argument('--readout', default='ps', choices=['ps', 'discard', 're'])   # ps: post-select the verb ancilla (pure caption state, rank-2 swap operator D); discard: trace it out (mixed caption state rho_c, trace 1, score log sqrt<i|rho_c|i>)
+ap.add_argument('--readout', default='ps', choices=['ps', 'discard', 're', 'local', 'localre'])   # ps: post-select the verb ancilla (pure caption state, rank-2 swap operator D); discard: trace it out (mixed caption state rho_c, trace 1, score log sqrt<i|rho_c|i>)
 ap.add_argument('--tn_born', action='store_true')   # TN control with a Born-type score log|<t|i>| (quadratic in the image) instead of the cosine
 ap.add_argument('--trainscore', default='log', choices=['log', 'abs', 'sq'])   # training logits from the log-overlap S: log (S), abs (e^S = |<t|i>|), sq (e^2S = |<t|i>|^2); evaluation unchanged (same pairwise decisions)
 ap.add_argument('--learntau', action='store_true')   # learn the InfoNCE temperature (CLIP-style logit scale, init 1/tau, capped at 1000)
@@ -47,7 +47,15 @@ ap.add_argument('--spatial', type=int, default=0)   # K>0: + K learned attention
 ap.add_argument('--dump', action='store_true')   # store per-item swap95 margins (pos-neg, calibrated, prior, caption words) in the test json
 ap.add_argument('--roles', type=float, default=0.0)   # >0: shared subject / object role circuits (3-qubit, --Lrole layers, init scale = this value) on the two noun slots before the verb (TN's A/B factors)
 ap.add_argument('--Lrole', type=int, default=4)
+# local: score = tr(rho_A H_A(i)) + tr(rho_B H_B(i)), rho_A/B = reduced states of the unit caption state on the subject/object
+#        noun wires (nq qubits each), H = learned Hermitian image observables (joint unit Frobenius norm): linear in the image,
+#        k-qubit observables (no global-overlap concentration); localre: + Re<t^|i> (global term, own unit image state)
 ap.add_argument('--ema', type=float, default=0.0)   # >0: exponential moving average of all weights (decay per step, TF-style warm-up); val selection, checkpoint and test use the averaged weights (one model, Polyak averaging)
+# ansatz size per word (all extra layers are identity at angle 0, so smaller ansatze are nested in larger ones)
+ap.add_argument('--noun_ansatz', default='hea', choices=['hea', 'msp'])   # msp: exact minimal noun state, 2D-1 angles (Mottonen RY tree + phases), no redundant directions
+ap.add_argument('--noun_alloc', default=''); ap.add_argument('--verb_alloc', default='')   # 'beta:Lmin': word w gets ceil(L * (N_w/N_max)^beta) layers (>= Lmin), N_w = train occurrences
+ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr', type=float, default=0.0); ap.add_argument('--noun_lr', type=float, default=0.0)   # verb angle init scale (0.01 = near identity, lazy) / separate verb LR (0 = --lr)
+ap.add_argument('--fisher', default='')   # checkpoint: no training; per-word Jacobian ranks, data Fisher spectra, per-word train/val accuracy -> <out>.json
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'; CD = torch.complex64
@@ -139,41 +147,76 @@ def circuit_apply(prm, n, psi):                              # = circuit(prm, n)
                 psi = torch.cos(a / 2)[:, None] * psi - 1j * torch.sin(a / 2)[:, None] * psi[:, perm]
     return psi
 
+NN_ = torch.zeros(len(nouns)); NV_ = torch.zeros(len(verbs))       # train occurrences per word (subject + object for nouns)
+for c_ in sets['train'].cap: NN_[c_[0]] += 1; NN_[c_[2]] += 1; NV_[c_[1]] += 1
+def alloc(spec, N, Lmax):                                       # per-word layer count; words absent from train get Lmin
+    if not spec: return torch.full((len(N),), Lmax)
+    beta, lmin = float(spec.split(':')[0]), int(spec.split(':')[1])
+    return torch.ceil(Lmax * (N / N.max()) ** beta).clamp(lmin, Lmax).long()
+def msp_state(p):                                               # p [n, 2D-1]: D-1 tree angles (magnitudes, qubit 0 = MSB) then D phases
+    m = torch.ones(len(p), 1, device=p.device); k0 = 0
+    for l in range(NQ):
+        th = p[:, k0:k0 + 2 ** l]; k0 += 2 ** l; m = torch.stack([m * torch.cos(th / 2), m * torch.sin(th / 2)], -1).reshape(len(p), -1)
+    return m.to(CD) * torch.exp(1j * p[:, k0:].to(CD))
+
 class SlotSVO(nn.Module):
     def __init__(s):
         super().__init__()
-        s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
-        s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * 0.01)
+        s.noun = nn.Parameter(torch.randn(len(nouns), 2 * DIM - 1) if args.noun_ansatz == 'msp' else torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
+        s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * args.vinit)
+        lay = lambda Lw, Lmax: (torch.arange(Lmax)[None] < Lw[:, None]).float()[:, :, None, None]
+        s.register_buffer('vmask', lay(alloc(args.verb_alloc, NV_, args.Lverb), args.Lverb), persistent=False)
+        s.register_buffer('nmask', lay(alloc(args.noun_alloc, NN_, args.L), args.L) if args.noun_ansatz == 'hea' else torch.ones(len(nouns), 1), persistent=False)
+        s.ovr = None                                            # (subject, verb, object) per-caption parameter copies (Fisher analysis)
         if args.roles: s.role = nn.Parameter(torch.randn(2, args.Lrole, NQ, NP_ENT) * args.roles)   # [subject, object]
-        s.feat = Feat(); s.ln = nn.LayerNorm(s.feat.dim()); s.img = nn.Linear(s.feat.dim(), 2 * DIM * DIM)
+        s.feat = Feat(); s.ln = nn.LayerNorm(s.feat.dim()); s.img = nn.Linear(s.feat.dim(), 2 * DIM * DIM * {'local': 2, 'localre': 3}.get(args.readout, 1))
     def image(s, idx):
         v = torch.view_as_complex(s.img(F.dropout(s.ln(s.feat(idx)), args.drop, s.training)).reshape(len(idx), -1, 2).contiguous())
-        return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
+        nrm = lambda x: x / x.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
+        if args.readout in ('local', 'localre'):                # [i, 2 slots, DIM, DIM] Hermitian, flattened; + global unit state for localre
+            M = v[:, :2 * DIM * DIM].reshape(len(idx), 2, DIM, DIM); H = nrm((0.5 * (M + M.conj().transpose(-1, -2))).reshape(len(idx), -1))
+            return H if args.readout == 'local' else torch.cat([H, nrm(v[:, 2 * DIM * DIM:])], -1)
+        return nrm(v)
     def text(s, caps):                                          # --normtrain: unit caption state in training AND evaluation (no norm / p0 prior anywhere)
         t = s.text_raw(caps); return t / t.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12) if args.normtrain else t
+    def nstate(s, P):                                           # noun states from gathered (masked) noun parameters
+        return msp_state(P) if args.noun_ansatz == 'msp' else circuit(P, NQ + args.anc_noun)[:, :, 0].reshape(len(P), DIM, -1)[:, :, 0]
+    def gather(s, caps):
+        c = torch.tensor(caps, device=dev); g = lambda i: s.noun[i] * s.nmask[i] if args.noun_ansatz == 'hea' else s.noun[i]
+        return g(c[:, 0]), s.verb[c[:, 1]] * s.vmask[c[:, 1]], g(c[:, 2])
     def text_raw(s, caps):
-        c = torch.tensor(caps, device=dev); ns = lambda i: circuit(s.noun[i], NQ + args.anc_noun)[:, :, 0].reshape(len(i), DIM, -1)[:, :, 0]
-        xy = torch.einsum('ca,cb->cab', s.roled(ns(c[:, 0]), 0), s.roled(ns(c[:, 2]), 1)).reshape(len(caps), -1)
+        Ps, Pv, Po = s.ovr if s.ovr is not None else s.gather(caps)
+        xy = torch.einsum('ca,cb->cab', s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)
         if args.anc:                                                # xy (x) |0..0>_anc, verb on 6+anc qubits, keep the anc = 0 branch
             xy = F.pad(xy[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
-            return circuit_apply(s.verb[c[:, 1]], 2 * NQ + args.anc, xy).reshape(len(caps), DIM * DIM, -1)[:, :, 0]
-        return circuit_apply(s.verb[c[:, 1]], 2 * NQ, xy)
+            return circuit_apply(Pv, 2 * NQ + args.anc, xy).reshape(len(caps), DIM * DIM, -1)[:, :, 0]
+        return circuit_apply(Pv, 2 * NQ, xy)
     def roled(s, v, r):                                         # role circuit r (0 subject, 1 object) on a noun state, shared over all words
         return v if not args.roles else v @ circuit(s.role[r:r + 1], NQ)[0].T
     def text_full(s, caps):                                     # verb output with the ancilla kept: [c, DIM*DIM, 2^anc]
-        c = torch.tensor(caps, device=dev); ns = lambda i: circuit(s.noun[i], NQ + args.anc_noun)[:, :, 0].reshape(len(i), DIM, -1)[:, :, 0]
-        xy = F.pad(torch.einsum('ca,cb->cab', s.roled(ns(c[:, 0]), 0), s.roled(ns(c[:, 2]), 1)).reshape(len(caps), -1)[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
-        return circuit_apply(s.verb[c[:, 1]], 2 * NQ + args.anc, xy).reshape(len(caps), DIM * DIM, -1)
+        Ps, Pv, Po = s.gather(caps)
+        xy = F.pad(torch.einsum('ca,cb->cab', s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
+        return circuit_apply(Pv, 2 * NQ + args.anc, xy).reshape(len(caps), DIM * DIM, -1)
+    def rho(s, caps):                                           # reduced states of the unit caption state: subject wires A, object wires B
+        t = F.normalize(s.text(caps), dim=-1).reshape(len(caps), DIM, DIM)
+        return torch.einsum('cab,cdb->cad', t, t.conj()), torch.einsum('cab,cae->cbe', t, t.conj()), t.reshape(len(caps), -1)
+    def local(s, caps, h, diag=False):                          # tr(rho_A H_A) + tr(rho_B H_B) [+ Re<t^|i>]; diag: matched pairs (caption c with image c)
+        rA, rB, t = s.rho(caps); H = h[:, :2 * DIM * DIM].reshape(len(h), 2, DIM, DIM); e = 'cad,cda->c' if diag else 'cad,ida->ci'
+        out = (torch.einsum(e, rA, H[:, 0]) + torch.einsum(e, rB, H[:, 1])).real
+        if args.readout == 'localre': g = h[:, 2 * DIM * DIM:]; out = out + ((t.conj() * g).sum(-1) if diag else torch.einsum('cx,ix->ci', t.conj(), g)).real
+        return out
     def score(s, caps, h):
+        if args.readout in ('local', 'localre'): return s.local(caps, h)
         if args.readout == 'discard': return 0.5 * torch.log(torch.einsum('cxa,ix->cia', s.text_full(caps).conj(), h).abs().pow(2).sum(-1) + 1e-24)
         if args.readout == 're': return torch.einsum('cx,ix->ci', F.normalize(s.text(caps), dim=-1).conj(), h).real   # linear readout: Re<t^|i> (Hadamard test), signed, cosine-like
         return torch.log(torch.einsum('cx,ix->ci', s.text(caps).conj(), h).abs() + 1e-12)
     def pair(s, caps, idx):
+        if args.readout in ('local', 'localre'): return s.local(caps, s.image(idx), diag=True)
         if args.readout == 'discard': return 0.5 * torch.log(torch.einsum('cxa,cx->ca', s.text_full(caps).conj(), s.image(idx)).abs().pow(2).sum(-1) + 1e-24)
         if args.readout == 're': return (F.normalize(s.text(caps), dim=-1).conj() * s.image(idx)).sum(-1).real
         return torch.log((s.text(caps).conj() * s.image(idx)).sum(-1).abs() + 1e-12)
     def lognorm(s, caps):
-        if args.readout in ('discard', 're'): return torch.zeros(len(caps), device=dev)   # tr rho_c = 1: no post-selection prior
+        if args.readout in ('discard', 're', 'local', 'localre'): return torch.zeros(len(caps), device=dev)   # tr rho_c = 1: no post-selection prior
         return 0.5 * torch.log(s.text(caps).abs().pow(2).sum(-1) + 1e-24)
 
 class TNSVO(nn.Module):                                         # classical control in the same pipeline: s = sum_r (A_r.x)(B_r.y) C_r, cosine with the image
@@ -208,9 +251,15 @@ if args.kd:
     print('KD teacher', len(teacher), 'members, weight', args.kdw, flush=True)
 kl = lambda s_, t_: F.kl_div(F.log_softmax(s_, -1), F.log_softmax(t_, -1), log_target=True, reduction='batchmean')
 print('params', sum(p.numel() for p in model.parameters()), f'L {args.L} Lverb {args.Lverb}', flush=True)
+if args.model == 'vqc' and args.R == 1:
+    _nv = int(model.vmask.sum().item()) * model.verb.shape[2] * NP_ENT
+    _nn = int(model.nmask.sum().item()) * model.noun.shape[2] * NP_ENT if args.noun_ansatz == 'hea' else model.noun.numel()
+    print('active word params: nouns', _nn, 'verbs', _nv, 'mean noun layers', model.nmask.reshape(len(nouns), -1).sum(1).mean().item(),
+          'mean verb layers', model.vmask.reshape(len(verbs), -1).sum(1).mean().item(), flush=True)
 _mm = list(model.m) if args.R > 1 else [model]
 logit_scale = nn.Parameter(torch.tensor(math.log(1 / args.tau), device=dev), requires_grad=args.learntau)
-opt = torch.optim.AdamW([{'params': [p for m_ in _mm for p in (m_.noun, m_.verb) + ((m_.role,) if getattr(args, 'roles', 0) and hasattr(m_, 'role') else ())], 'weight_decay': 0.0},
+opt = torch.optim.AdamW([{'params': [p for m_ in _mm for p in (m_.noun,) + ((m_.role,) if getattr(args, 'roles', 0) and hasattr(m_, 'role') else ())], 'weight_decay': 0.0, 'lr': args.noun_lr or args.lr},
+                         {'params': [m_.verb for m_ in _mm], 'weight_decay': 0.0, 'lr': args.verb_lr or args.lr},
                          {'params': [p for m_ in _mm for p in list(m_.ln.parameters()) + list(m_.img.parameters())], 'weight_decay': args.wd, 'lr': args.img_lr or args.lr},
                          {'params': [p for m_ in _mm for p in m_.feat.parameters()], 'weight_decay': args.wd, 'lr': args.feat_lr or args.img_lr or args.lr},
                          {'params': [logit_scale], 'weight_decay': 0.0}], lr=args.lr)
@@ -288,6 +337,82 @@ def diagnose():
                      'image_dependence_ratio_median': (SDv / Mv.abs().clamp_min(1e-9)).median().item(),
                      'frac_pairs_sign_flips_over_images': ((Mv.abs() < SDv)).float().mean().item(), 'visibility_q10_50_90': q(Vv)}
     return out
+def fisher_analysis():                                          # per-word geometry and data Fisher of a trained checkpoint (no training)
+    if args.fisher != 'init': model.load_state_dict(torch.load(args.fisher, map_location=dev))   # 'init': untrained model (rank vs --vinit)
+    model.eval()
+    eig = lambda G: torch.linalg.eigvalsh(G.double().cpu()).clamp_min(0).flip(-1)      # CPU: CUDA eigh is broken in these envs
+    rk = lambda ev, tol: (ev > tol * ev[..., :1].clamp_min(1e-300)).sum(-1).tolist()
+    alphas = torch.tensor([1e-2, 1e-1, 1.0, 10.0, 100.0], dtype=torch.float64)
+    out = {'ckpt': args.fisher, 'split_id': record['id'], 'n_train': len(sets['train']), 'alphas': alphas.tolist(), 'args': vars(args)}
+    hea = args.noun_ansatz == 'hea'; nm = (lambda i: model.nmask[i]) if hea else (lambda i: 1.0)
+    tn_ids = torch.nonzero(NN_ > 0)[:, 0]; tv_ids = torch.nonzero(NV_ > 0)[:, 0]; t0 = time.time()
+    # (1) noun state Jacobian (data-free): real Jacobian of |psi_w> and its projective part (= QFI rank)
+    Praw = model.noun[tn_ids.to(dev)].detach().requires_grad_(); psi = model.nstate(Praw * nm(tn_ids.to(dev))); rows = []
+    for k in range(DIM):
+        for part in (psi.real, psi.imag): rows.append(torch.autograd.grad(part[:, k].sum(), Praw, retain_graph=True)[0].reshape(len(Praw), -1))
+    J = torch.stack(rows, 1); Jc = J[:, 0::2] + 1j * J[:, 1::2]; ps_ = psi.detach()
+    Jp = Jc - ps_[:, :, None] * torch.einsum('nd,ndt->nt', ps_.conj(), Jc)[:, None]; Jr = torch.cat([Jp.real, Jp.imag], 1)
+    evJ, evQ = eig(J @ J.transpose(1, 2)), eig(Jr @ Jr.transpose(1, 2))
+    nouns_out = {'id': tn_ids.tolist(), 'N': NN_[tn_ids].tolist(), 'T': (model.nmask[tn_ids.to(dev)].sum((1, 2, 3)) * (NQ + args.anc_noun) * NP_ENT).tolist() if hea else [model.noun.shape[1]] * len(tn_ids),
+                 'state_rank': rk(evJ, 1e-8), 'state_rank_1e-5': rk(evJ, 1e-5), 'qfi_rank': rk(evQ, 1e-8), 'qfi_rank_1e-5': rk(evQ, 1e-5)}
+    print('nouns: median state / qfi rank', np.median(nouns_out['state_rank']), np.median(nouns_out['qfi_rank']), 'T', np.median(nouns_out['T']), f'({time.time() - t0:.0f}s)', flush=True)
+    # (2) verb Jacobian over its training contexts (forward mode, one tangent per angle): rank of d(unit sentence state)/d(verb angles)
+    caps_u = sorted(set(sets['train'].cap)); Tv = model.verb[0].numel(); Gv = torch.zeros(len(verbs), Tv, Tv, device=dev); ch = 1024 if NQ < 5 else 256
+    for a in range(0, len(caps_u), ch):
+        cc = caps_u[a:a + ch]; c1 = torch.tensor([c_[1] for c_ in cc], device=dev); Ps, _, Po = model.gather(cc); Ps, Po = Ps.detach(), Po.detach()
+        Vr, m = model.verb[c1].detach(), model.vmask[c1]
+        def f(V):
+            model.ovr = (Ps, V * m, Po); return torch.view_as_real(F.normalize(model.text_raw(cc), dim=-1)).reshape(len(cc), -1)
+        cols = []
+        for p in range(Tv):
+            tg = torch.zeros_like(Vr).reshape(len(cc), -1); tg[:, p] = 1
+            cols.append(torch.func.jvp(f, (Vr,), (tg.reshape(Vr.shape),))[1].detach())
+        cols = torch.stack(cols)                                    # [Tv, ch, M]
+        for v in c1.unique():
+            Jv = cols[:, c1 == v].reshape(Tv, -1); Gv[v] += Jv @ Jv.T
+        del cols
+    model.ovr = None; evV = eig(Gv[tv_ids.to(dev)])
+    nctx = torch.zeros(len(verbs)); [nctx.__setitem__(c_[1], nctx[c_[1]] + 1) for c_ in caps_u]
+    verbs_out = {'id': tv_ids.tolist(), 'N': NV_[tv_ids].tolist(), 'n_contexts': nctx[tv_ids].tolist(), 'T': (model.vmask[tv_ids.to(dev)].sum((1, 2, 3)) * model.verb.shape[2] * NP_ENT).tolist(),
+                 'ctx_rank': rk(evV, 1e-8), 'ctx_rank_1e-5': rk(evV, 1e-5), 'angle_norm': (model.verb * model.vmask)[tv_ids.to(dev)].flatten(1).norm(dim=1).tolist()}
+    print('verbs: context ranks done', f'({time.time() - t0:.0f}s)', flush=True)
+    # (3) data Fisher per word: per-caption gradients of the training loss (one batch pass over train, gradient of each caption's own parameter copies)
+    Tn = model.noun[0].numel(); Fn = torch.zeros(len(nouns), Tn, Tn, device=dev); Fv = torch.zeros(len(verbs), Tv, Tv, device=dev); tot, nb = 0.0, 0
+    trp = sets['train'].sample(frac=1, random_state=args.seed * 1000)
+    for a in range(0, len(trp) - args.batch + 1, args.batch):
+        b = trp.iloc[a:a + args.batch]; cc = list(b.cap); c = torch.tensor(cc, device=dev)
+        R = [model.noun[c[:, 0]].detach().requires_grad_(), model.verb[c[:, 1]].detach().requires_grad_(), model.noun[c[:, 2]].detach().requires_grad_()]
+        model.ovr = (R[0] * nm(c[:, 0]), R[1] * model.vmask[c[:, 1]], R[2] * nm(c[:, 2]))
+        S = model.score(cc, model.image(torch.tensor(b.pi.values))) / args.tau
+        same = torch.tensor([[ci == cj for cj in cc] for ci in cc], device=dev) | torch.tensor(b.pi.values[:, None] == b.pi.values[None, :], device=dev)
+        S = S.masked_fill(same & ~torch.eye(len(b), dtype=torch.bool, device=dev), -1e4); lab = torch.arange(len(b), device=dev)
+        loss = (1 - args.wtxt) * F.cross_entropy(S, lab) + args.wtxt * F.cross_entropy(S.T, lab); tot += loss.item(); nb += 1
+        g = [x * len(b) for x in torch.autograd.grad(loss, R)]     # per-example gradients (loss is a batch mean)
+        for gi, ids, Fm in ((g[0], c[:, 0], Fn), (g[2], c[:, 2], Fn), (g[1], c[:, 1], Fv)):
+            gi = gi.reshape(len(b), -1).detach(); Fm.index_add_(0, ids, gi[:, :, None] * gi[:, None, :])
+    model.ovr = None; out['train_loss'] = tot / nb
+    for name, Fm, ids, d_ in (('nouns', Fn, tn_ids, nouns_out), ('verbs', Fv, tv_ids, verbs_out)):
+        ev = eig(Fm[ids.to(dev)])                                   # [n_words, T]
+        d_['fisher_top'] = ev[:, :8].tolist(); d_['fisher_trace'] = ev.sum(1).tolist()
+        d_['fisher_rank_1e-5'] = rk(ev, 1e-5)
+        d_['deff'] = (ev[:, :, None] / (ev[:, :, None] + alphas)).sum(1).tolist()           # effective number of parameters per alpha
+        d_['occam'] = (0.5 * torch.log1p(ev[:, :, None] / alphas)).sum(1).tolist()         # Laplace log-evidence penalty (log det of posterior/prior precision)
+    print('data Fisher done', f'({time.time() - t0:.0f}s) train loss {out["train_loss"]:.3f}', flush=True)
+    # (4) per-word accuracy (std task: pos vs neg image) on train and val
+    with torch.no_grad():
+        for split in ('train', 'val'):
+            d = sets[split]; cor = []
+            for a in range(0, len(d), 512):
+                b = d.iloc[a:a + 512]; cc = list(b.cap); p_, n_ = model.pair(cc, torch.tensor(b.pi.values)), model.pair(cc, torch.tensor(b.ni.values))
+                cor.append((p_ > n_).float() + 0.5 * (p_ == n_).float())
+            cor = torch.cat(cor).cpu(); C = torch.tensor(list(d.cap))
+            for name, cols_, ids, d_ in (('nouns', (0, 2), tn_ids, nouns_out), ('verbs', (1,), tv_ids, verbs_out)):
+                n_ = torch.zeros(len(nouns) if name == 'nouns' else len(verbs)); s_ = torch.zeros_like(n_)
+                for j in cols_: n_.index_add_(0, C[:, j], torch.ones(len(C))); s_.index_add_(0, C[:, j], cor)
+                d_[f'n_{split}'] = n_[ids].tolist(); d_[f'acc_{split}'] = (s_[ids] / n_[ids].clamp_min(1)).tolist()
+    out['nouns'], out['verbs'] = nouns_out, verbs_out; out['seconds'] = time.time() - t0
+    json.dump(out, open(args.out + '.json', 'w')); print('FISHER done', f'{out["seconds"]:.0f}s', flush=True)
+if args.fisher: fisher_analysis(); raise SystemExit
 if args.diag:
     assert args.readout == 'ps', '--diag assumes pure caption states'
     model.load_state_dict(torch.load(args.diag, map_location=dev)); r = {'diag': args.diag, 'split_id': record['id'], 'geom': diagnose(), 'args': vars(args)}
