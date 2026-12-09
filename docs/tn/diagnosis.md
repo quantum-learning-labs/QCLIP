@@ -32,6 +32,9 @@ Checkpoints: G1SP = `tn_s7e_g1sp_s0c` (PSG, image graph TN + structural readout,
 6. **Eval-only fix checks (§5.1):** re-normalising the frozen ψ by κ log π lifts relabel choice .46 → .91 but is a frequency prior
    (reverse .59 → .42, replace-rel unchanged, val rsum −17 to −29); cleaned caption graphs at eval time cost 8 val rsum; class-overlap
    batches raise the relation incentive only ×1.9. None is a fix on its own; runs 1 (direct word path) and 2 (pos_ml) stay first.
+7. **Training runs (§5.2):** the direct word path closes the recall gap (373.0 > BoW 370.5) with swap_full .995, but the tree
+   path then carries no image information (rsum 3.6 alone): order is learned as a caption prior from the text-side negatives. Step 9
+   pos_ml (1 seed) removes the predicate bias only to chance and the model switches the structural term off (γ .011, rsum −12).
 
 ## 1. The model as implemented
 
@@ -162,7 +165,7 @@ Cost: S = eval-only or < 2 GPU-h; M = one 150-epoch run (~1 pool day); L = code 
 | — | **Matched MLP control** | — | dropped by the user 2026-11-25; listed for completeness | — | — | — |
 | — | **Distillation, extra data** | — | need your decision (out of scope rules) | — | — | — |
 
-Proposed order (updated after §5.1): 5 and 10 done/free; 3, 4 and 7 checked eval-only (below); run 2 started 2026-12-09 (tn_s9_pml_s0/s1, smew); run 1 on hold (step 4c already ran it, see row 1); 6 after. Nothing launched without approval.
+Proposed order (updated after §5.1): 5 and 10 done/free; 3, 4 and 7 checked eval-only (below); runs 1 and 2 done (§5.2): both negative as grounding fixes; 6 next only if it targets the grounding of order (see §5.2). Nothing launched without approval.
 
 ### 5.1 Eval-only checks of solutions 3, 4, 7, 10 (frozen G1SP, 2026-12-09)
 
@@ -203,6 +206,50 @@ with the caption's own image (chance .5); SC-PSG = full / structural-term-only a
 kNN batches from an 8k pool reach Jaccard .25 (not the .5 the plan asked for) and raise the incentive ×1.9, but the relation term's
   score spread stays ~.007 and it is worth ~1.5 R@1 points in every batch type. Predicted effect of a sampler run: **weak** (well
   below the ×3–10 hoped for); larger pools would raise the Jaccard further. Demoted below runs 1, 2 and 6.
+
+
+### 5.2 Training runs: direct word path (#1) and step 9 pos_ml (#2), 2026-12-09
+
+**#1 direct word path** (`tn_s9_hyb_s0`, 1 seed: 5d text-only recipe incl. swapped-caption negatives + `text.compose: hybrid`,
+mix fixed 1; HPC). Paths switched off at eval with `tools/tn/bench_ablate.py`; caption-only = image ignored (diag pairs).
+
+| | TN alone (5d) | BoW control | **hybrid** | hybrid, tree path only | hybrid, word path only |
+|---|---|---|---|---|---|
+| COCO5k rsum | 325.8 | 370.5 | **373.0** | 3.6 | 361.9 |
+| swap_full | .995 | .222 | .995 | .996 | .220 |
+| ARO-Att / Rel | .737 / .575 | .262 / .277 | .790 / .587 | .776 / .584 | .267 / .283 |
+| SC swap-obj / swap-att | .377 / .428 | .152 / .238 | .414 / .460 | .365 / .378 | .172 / .290 |
+| SC replace obj / att / rel | .743 / .514 / .452 | .865 / .689 / .596 | .837 / .645 / .520 | .251 / .221 / .277 | .876 / .724 / .594 |
+| SVO swap-animate | .964 | .164 | .836 | .891 | .236 |
+| Winoground text | .159 | .079 | .082 | .069 | .064 |
+
+Caption-only (image ignored) on the hybrid: ARO-Att .801 vs .790 with image, swap_full .992 vs .995, SC swap-obj .627 vs .627.
+Interaction share of the tree path .57 (median; ltneg .45).
+
+- The step-4c failure (word order lost) did **not** recur: with swapped-caption negatives the tree keeps order (swap_full .995).
+- But the two paths **factorise**: the word path carries all image grounding (rsum 361.9 alone); the tree path carries no image
+  information (rsum 3.6 alone) and acts as a caption-plausibility scorer: it alone gets swap_full .996 and ARO-Att .776, and picks
+  the wrong caption on replace-* (.22–.28, below chance). Adding it buys +11 rsum and the order tests, and costs 4–8 points on the
+  grounded replace-* tests. Every order-sensitive score of the hybrid is reproduced without the image.
+- **Reading (P2, P5):** under InfoNCE, word order reaches the model only through the text-side swap negatives, so it is learned
+  as a text prior, not grounded in the image. The direct word path removes the recall gap but does not make composition
+  image-grounded. Passes rsum and swap_full, but the swap_full pass is a text prior; not adopted as "composition that grounds".
+  Thesis link: a contrastive readout over (text graph) x (image) identifies order only where the negatives vary it on the image
+  side (requirement I) — none of our image-side negatives does.
+
+**#2 step 9 pos_ml** (G1SP recipe + positive-only ML of p(l|r), weight 1; seed 1 done, seed 0 re-running on HPC after an OOM):
+
+| | G1SP s0c | G1SP s1b | **pos_ml s1** |
+|---|---|---|---|
+| PSG rsum | 361.5 | 357.8 | 345.4 |
+| γ (structural weight) | .318 | .653 | **.011** |
+| graph choice, structural term: relabel / reverse / wrong class | .475 / .549 / .737 | .443 / .535 / .752 | .505 / .416 / .482 |
+| SC-PSG (ties wrong) swap-obj / replace-rel; rel-off replace-rel | .396 / .380; .381 | .337 / .415; .416 | .446 / .380; .381 |
+
+- As predicted, pos_ml removes the rare-predicate bias (relabel .44–.48 → .505), but only to chance; reverse falls to .42.
+- The contrastive loss answers the ML term by switching the structural term off (γ .32–.65 → .011) and object alignment degrades
+  (wrong-class choice .74 → .48): the struct readout stops contributing (rel-off = full), retrieval −12 to −16.
+- Seed 0 pending; with one seed the verdict is **negative**: ML on positives does not ground relations inside this readout.
 
 ## 6. Data and code
 - `tools/tn/diag_run.py` parts: gamma, d1 (exact interaction share via a null word and per-word variants), d2 (batch losses,
