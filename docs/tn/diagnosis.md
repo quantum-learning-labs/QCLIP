@@ -138,7 +138,7 @@ Cost: S = eval-only or < 2 GPU-h; M = one 150-epoch run (~1 pool day); L = code 
 
 | rank | solution | problem | predicted effect | cheapest falsifying test | cost | thesis link |
 |---|---|---|---|---|---|---|
-| 1 | **Direct word path** (not new word vectors: the existing decoupled vectors u_w also feed the root through one shared map): t = LN(x_TN + M Σ_w u_w), i.e. the BoW control's route added in parallel to the tree | 1 | COCO5k rsum → ≥ BoW (370) with the TN's interactions on top; swap/SC unchanged or up | 1 run on the 5d recipe; pass = rsum > 360 and interaction share stays > .3 | M | does composition add on top of full lexical capacity? (ordering rank) |
+| 1 | **Direct word path**: the existing decoupled vectors u_w also feed the output through one shared map, t = LN(x_TN + M Σ_w u_w). **Already run in step 4c** (V1 learned mix, R2 mix fixed 1; no negatives): recall = BoW (R@10 .75/.58) but swap_full .49–.51 (chance): the TN path stopped carrying word order. Re-run only with a change that addresses that atrophy (e.g. swap negatives, which the 5d recipe has, or a stop-gradient from the lexical path into u_w) | 1 | if the atrophy is prevented: COCO5k rsum → BoW (370) with order kept; otherwise repeats 4c | 1 run; pass = rsum > 360 and swap_full > .9 and interaction share > .3 | M | does composition add on top of full lexical capacity? (ordering rank) |
 | 2 | **Step 9 pos_ml** (positive-only ML of p(l\|r), ready and equivalence-checked) | 2 | removes the prior bias (identified up to π by construction); relabel choice > .5, SC-PSG replace-rel up; retrieval ±2 (oracle ≤ +2.4) | the 2 paused runs | M | I: identifiability from positives |
 | 3 | **Prior-calibrated ψ** (rejected as an eval-time fix, §5.1): ψ = e^{s(r,ℓ) − s(r,none)} with a per-label bias b_ℓ shared across words, or likelihood vs uniform rather than π | 2 | same as 2 inside InfoNCE; cheaper to keep | eval: refit only b_ℓ on frozen G1SP (minutes), then 1 run | S → M | readout normalisation as a design variable (M1) |
 | 4 | **Caption-graph cleanup** (new): "N1 of N2" → N2 when N1 is a measure/part/collective noun; drop pronouns; "with" as attribute edge | 5 | fewer junk triples; relation term usable; SC-PSG replace-rel up | eval-only rescoring of G1SP with the new graphs; then 1 run | S → M | text graph family |
@@ -162,8 +162,7 @@ Cost: S = eval-only or < 2 GPU-h; M = one 150-epoch run (~1 pool day); L = code 
 | — | **Matched MLP control** | — | dropped by the user 2026-11-25; listed for completeness | — | — | — |
 | — | **Distillation, extra data** | — | need your decision (out of scope rules) | — | — | — |
 
-Proposed order (updated after §5.1): 5 and 10 done/free; 3, 4 and 7 checked eval-only (below); next runs 1 and 2 in parallel on one
-pool node, 6 after. Nothing launched without approval.
+Proposed order (updated after §5.1): 5 and 10 done/free; 3, 4 and 7 checked eval-only (below); run 2 started 2026-12-09 (tn_s9_pml_s0/s1, smew); run 1 on hold (step 4c already ran it, see row 1); 6 after. Nothing launched without approval.
 
 ### 5.1 Eval-only checks of solutions 3, 4, 7, 10 (frozen G1SP, 2026-12-09)
 
