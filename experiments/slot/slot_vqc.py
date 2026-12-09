@@ -31,6 +31,8 @@ ap.add_argument('--R', type=int, default=1)   # registers trained jointly: score
 ap.add_argument('--ens', default='')   # comma-separated checkpoints (same split): no training, evaluate the mean log-score (product of registers)
 ap.add_argument('--select', default='calibrated', choices=['raw', 'calibrated'])   # v2: select on val calibrated accuracy
 ap.add_argument('--model', default='vqc', choices=['vqc', 'tn'])   # tn: classical control (CP tensors, cosine with a learned d-dim image map)
+ap.add_argument('--readout', default='ps', choices=['ps', 're', 'local'])   # ps: log|<t|i>| (post-selected Born overlap); re: Re<t^|i> (linear, unit caption); local: reduced-state observables (as slot_svo.py)
+ap.add_argument('--vinit', type=float, default=0.01)   # adjective / relation angle init scale (0.01 = near identity = lazy; ~1 leaves the lazy regime)
 ap.add_argument('--d', type=int, default=512); ap.add_argument('--rank', type=int, default=128); ap.add_argument('--tn_born', action='store_true')   # tn_born: score log|cos|
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
@@ -65,7 +67,7 @@ if args.feat == 'both':
 print('image feature', args.feat, tuple(T.shape), 'missing pooled', sum(int(i) not in emb for i in tok['ids'].tolist()) if args.feat == 'both' else 0, flush=True)
 d['tok'] = d.image_id.map(lambda i: id2row.get(int(i), -1)); d = d[d.tok >= 0].reset_index(drop=True)
 if args.smoke:
-    d = pd.concat([d[d.split == s].head(n) for s, n in [('train', 2048), ('val', 512), ('test', 512)]]).reset_index(drop=True)
+    d = pd.concat([d[d.split == s].sample(n, random_state=0) for s, n in [('train', 2048), ('val', 512), ('test', 512)]]).reset_index(drop=True)
 nouns, adjs, rels = {}, {}, {}
 def enc(p):
     if p[0] == 'att': return ('att', [(adjs.setdefault(a, len(adjs)), nouns.setdefault(n, len(nouns))) for a, n in p[1]])
@@ -120,13 +122,13 @@ class SlotVQC(nn.Module):
         super().__init__()
         if args.param == 'circuit':
             s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, NP_ENT))
-            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ + args.anc, NP_ENT) * 0.01)
-            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ + args.anc, NP_ENT) * 0.01)
+            s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ + args.anc, NP_ENT) * args.vinit)
+            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ + args.anc, NP_ENT) * args.vinit)
         else:
             s.noun = nn.Parameter(torch.randn(len(nouns), DIM, 2) / 2 ** 0.5)
             s.adj = nn.Parameter(torch.randn(len(adjs), DIM, DIM, 2) * 0.01)
             s.rel = nn.Parameter(torch.randn(len(rels), DIM * DIM, DIM * DIM, 2) * 0.01)
-        s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * {'product': DIM, 'product2': 2 * DIM}.get(args.image, DIM * DIM))
+        s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * {'product': DIM, 'product2': 2 * DIM}.get(args.image, DIM * DIM) * (2 if args.readout == 'local' else 1))
     def unitary(s, prm, n):
         if args.param == 'circuit': return circuit(prm, n)
         A = torch.view_as_complex(prm.contiguous()); A = (A + A.conj().transpose(-1, -2)) / 2
@@ -143,6 +145,9 @@ class SlotVQC(nn.Module):
         v = torch.view_as_complex(s.noun[ids].contiguous()); return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
     def image_H(s, idx):
         v = torch.view_as_complex(s.img(s.ln(T[idx].to(dev))).reshape(len(idx), -1, 2).contiguous())
+        if args.readout == 'local':                                 # [i, 2, DIM, DIM] Hermitian observables (subject / object wires), joint unit Frobenius
+            M = v.reshape(len(idx), 2, DIM, DIM); Hm = (0.5 * (M + M.conj().transpose(-1, -2))).reshape(len(idx), -1)
+            return Hm / Hm.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
         if args.image == 'product': v = torch.einsum('ia,ib->iab', v, v).reshape(len(idx), -1)
         if args.image == 'product2': v = torch.einsum('ia,ib->iab', v[:, :DIM], v[:, DIM:]).reshape(len(idx), -1)
         return v / v.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)          # [B, 64] unit
@@ -150,19 +155,32 @@ class SlotVQC(nn.Module):
         out = torch.zeros(len(caps), h.shape[0], device=h.device)
         ai = [k for k, c in enumerate(caps) if c[0] == 'att']; ri = [k for k, c in enumerate(caps) if c[0] == 'rel']
         if ai:
-            H = h.reshape(-1, DIM, DIM); Hs = H + H.transpose(-1, -2)
-            Hs = Hs / Hs.abs().pow(2).sum((-1, -2), keepdim=True).sqrt().clamp_min(1e-12)
+            if args.readout != 'local':
+                H = h.reshape(-1, DIM, DIM); Hs = H + H.transpose(-1, -2)
+                Hs = Hs / Hs.abs().pow(2).sum((-1, -2), keepdim=True).sqrt().clamp_min(1e-12)
             def NP(j):
                 a = torch.tensor([caps[k][1][j][0] for k in ai], device=dev); n = torch.tensor([caps[k][1][j][1] for k in ai], device=dev)
                 return s.apply(s.adj[a], NQ, s.nstate(n))
-            amp = torch.einsum('ca,cb,iab->ci', NP(0).conj(), NP(1).conj(), Hs)
-            out[ai] = torch.log(amp.abs() + 1e-12)
+            if args.readout == 'local':                             # order-free pair: tr((rho_1 + rho_2)(H_A + H_B))/2, rho_j = unit NP_j state
+                P0, P1 = F.normalize(NP(0), dim=-1), F.normalize(NP(1), dim=-1); Hl = h.reshape(-1, 2, DIM, DIM).sum(1)
+                rho = torch.einsum('ca,cb->cab', P0, P0.conj()) + torch.einsum('ca,cb->cab', P1, P1.conj())
+                out[ai] = 0.5 * torch.einsum('cab,iba->ci', rho, Hl).real
+            else:
+                N0, N1 = NP(0), NP(1)
+                if args.readout == 're': N0, N1 = F.normalize(N0, dim=-1), F.normalize(N1, dim=-1)
+                amp = torch.einsum('ca,cb,iab->ci', N0.conj(), N1.conj(), Hs)
+                out[ai] = amp.real if args.readout == 're' else torch.log(amp.abs() + 1e-12)
         if ri:
             x = torch.tensor([caps[k][1][0] for k in ri], device=dev); r = torch.tensor([caps[k][1][1] for k in ri], device=dev)
             y = torch.tensor([caps[k][1][2] for k in ri], device=dev)
             xy = torch.einsum('ca,cb->cab', s.nstate(x), s.nstate(y)).reshape(len(ri), -1)
             t = s.apply(s.rel[r], 2 * NQ, xy)
-            out[ri] = torch.log(torch.einsum('cx,ix->ci', t.conj(), h).abs() + 1e-12)
+            if args.readout == 'local':                             # tr(rho_A H_A) + tr(rho_B H_B), reduced states of the unit caption
+                tt = F.normalize(t, dim=-1).reshape(len(ri), DIM, DIM); Hl = h.reshape(-1, 2, DIM, DIM)
+                rA = torch.einsum('cab,cdb->cad', tt, tt.conj()); rB = torch.einsum('cab,cae->cbe', tt, tt.conj())
+                out[ri] = (torch.einsum('cad,ida->ci', rA, Hl[:, 0]) + torch.einsum('cad,ida->ci', rB, Hl[:, 1])).real
+            elif args.readout == 're': out[ri] = torch.einsum('cx,ix->ci', F.normalize(t, dim=-1).conj(), h).real
+            else: out[ri] = torch.log(torch.einsum('cx,ix->ci', t.conj(), h).abs() + 1e-12)
         return out
 
 class TNARO(nn.Module):   # rel: t = sum_r (A_r.x)(B_r.y) C_r ; att: np = n + sum_r (P_r.n) Q_r per adjective, t = sum_r (S_r.np1)(S_r.np2) U_r (shared, symmetric) ; score = cos(t, image)
