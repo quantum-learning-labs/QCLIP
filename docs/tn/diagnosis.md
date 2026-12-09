@@ -10,8 +10,11 @@ Checkpoints: G1SP = `tn_s7e_g1sp_s0c` (PSG, image graph TN + structural readout,
 
 1. **The text TN does compose, but its first-order (lexical) channel is weak.** 45 % (text-only model) to 64 % (G1SP) of the centred
    sentence vector is word-interaction terms, growing with caption length. Linearising the text-only model drops COCO5k rsum from 325.9
-   to 275.6, so interactions are worth about +50. But the linear part (a typed bag of words with shared CP factors) is far below a free
-   bag of words (370.5): **the recall gap to BoW is a lexical-capacity problem, not a lack of composition.**
+   to 275.6, so interactions are worth about +50. The word vectors themselves are free (decoupling, step 3: one 128-d vector per word,
+   the same vectors the BoW control uses), but in the TN a word reaches the sentence vector only through the rest of the caption's
+   grammar tensors (x₁ = Σ_w J_w(c) d_w, J_w fixed by position and types), while BoW sends it straight through one shared map. That
+   first-order route reaches 275.6 vs BoW 370.5: **the recall gap to BoW is the route from word to output, not a lack of composition
+   and not missing word vectors.**
 2. **Relations are not identified by the objective, and the pmi normalisation biases what is learned.** Relation parameters stop
    moving after ~10 epochs; their effect on the loss is ~0.04 nats; the relation incentive is 0.005 in random batches and only 20 %
    larger in class-overlap batches. The learned ψ has the right *row preferences* (sitting → sitting on, riding → riding; corr with
@@ -25,7 +28,10 @@ Checkpoints: G1SP = `tn_s7e_g1sp_s0c` (PSG, image graph TN + structural readout,
    all ranking passes through sim + γS jointly (alignment U grows 0.57 → 32; γ peaks .88 at ep 10, ends .32).
 5. Secondary: the caption-graph heuristic links filler nouns ("side of ramp", "kind of tail", "bears on it"; "of" and "with" are
    the two most frequent relation words), the image leaves are content-limited (probe .70 vs CLIP crops .93), and the readout prior π
-   is estimated on all graphs including test (leak; small).
+   is estimated on all graphs including test (leak; measured effect ≤ 0.1 rsum).
+6. **Eval-only fix checks (§5.1):** re-normalising the frozen ψ by κ log π lifts relabel choice .46 → .91 but is a frequency prior
+   (reverse .59 → .42, replace-rel unchanged, val rsum −17 to −29); cleaned caption graphs at eval time cost 8 val rsum; class-overlap
+   batches raise the relation incentive only ×1.9. None is a fix on its own; runs 1 (direct word path) and 2 (pos_ml) stay first.
 
 ## 1. The model as implemented
 
@@ -61,7 +67,7 @@ Notation: c caption, I image, batch B = 512, word dim 128, object leaf 32, apex 
 | | proposition | prediction | check | verdict |
 |---|---|---|---|---|
 | P1 | text composition is near-additive (x ≈ x₁) | small interaction share; TN ≈ constrained BoW | d1: share ‖x−x₁‖/‖x‖ | **rejected**: median .45 (text-only), .65 (G1SP), rises 0.37→0.70 with length; linear-only rsum 275.6 vs full 325.9 |
-| P1' | (revised) the first-order channel is lexically constrained | linear part < free BoW | d1 linear rsum vs BoW | **supported**: 275.6 vs 370.5 |
+| P1' | (revised) the first-order route J_w is the constraint (word vectors are free since decoupling) | linear part < BoW with the same vectors | d1 linear rsum vs BoW | **supported**: 275.6 vs 370.5; step 5e also saw the gap on train images (412 vs 451) and the TN still rising at ep 150, so part is fit speed |
 | P2 | random batches give relations no incentive | relation params stall; small loss effect; larger in class-overlap batches | gamma trajectory, d2 | **supported (weak form)**: V stalls at ep 10; Δloss .04 nats; incentive .0053 random vs .0063 hard (Jaccard .09 vs .19) |
 | P3 | the image side loses content first | leaf probe < crops; errors with all classes present | 8C probe, 8A | supported (prior evidence); wider leaves (8D) did not help recall, so not the binding constraint |
 | P4 | ψ is identified only up to π / batch differences | learned ψ = shared profile, weakly tied to data PMI | d3 | **revised**: row-specific std .41 ≫ shared .09, corr with PMI .33 (preferences learned), but corr(log π, mean log ψ) = −.66: the pmi gauge E_π ψ = 1 turns into a rare-predicate bonus; random relabels score higher than true labels for 65 % of words |
@@ -117,7 +123,7 @@ Pools never mixed: COCO5k (5k images, 25k captions), PSG pool (coco_psg, 2163 im
 
 | # | problem | kind | evidence | thesis link |
 |---|---|---|---|---|
-| 1 | weak lexical channel: x₁ = Σ J_w d_w with words entering as diagonal gates in one shared rank-128 space → TN below BoW | theory + data | P1', d1 | generator family: shared CP factors trade lexical capacity for identifiability |
+| 1 | weak first-order route: free word vectors (decoupled) reach the output only through J_w, the product of the other words' grammar tensors along the path to the root (rank ≤ 128, attenuated with depth) → TN below BoW, which uses the same word vectors with a direct map | theory + data | P1', d1 | generator family: shared CP factors trade lexical capacity for identifiability |
 | 2 | the objective does not identify relations, and the pmi gauge converts the prior into a rare-label bonus | theory | P2, P4, d2, d3, pairs | requirement I, R; readout normalisation (M1) |
 | 3 | benchmarks partly blind: ARO/SVO measure the text prior | data | P5, pairs | R: ordering rank includes caption-only terms |
 | 4 | channel entanglement: cosine meaningless without S in G1SP; composition in t(c) reaches the score only through a co-adapted residual | data | d1, d2 | L: gradient routes |
@@ -132,16 +138,16 @@ Cost: S = eval-only or < 2 GPU-h; M = one 150-epoch run (~1 pool day); L = code 
 
 | rank | solution | problem | predicted effect | cheapest falsifying test | cost | thesis link |
 |---|---|---|---|---|---|---|
-| 1 | **Lexical residual**: t = LN(x_TN + Σ_w e_w) (free per-word vectors added at the root) | 1 | COCO5k rsum → ≥ BoW (370) with the TN's interactions on top; swap/SC unchanged or up | 1 run on the 5d recipe; pass = rsum > 360 and interaction share stays > .3 | M | does composition add on top of full lexical capacity? (ordering rank) |
+| 1 | **Direct word path** (not new word vectors: the existing decoupled vectors u_w also feed the root through one shared map): t = LN(x_TN + M Σ_w u_w), i.e. the BoW control's route added in parallel to the tree | 1 | COCO5k rsum → ≥ BoW (370) with the TN's interactions on top; swap/SC unchanged or up | 1 run on the 5d recipe; pass = rsum > 360 and interaction share stays > .3 | M | does composition add on top of full lexical capacity? (ordering rank) |
 | 2 | **Step 9 pos_ml** (positive-only ML of p(l\|r), ready and equivalence-checked) | 2 | removes the prior bias (identified up to π by construction); relabel choice > .5, SC-PSG replace-rel up; retrieval ±2 (oracle ≤ +2.4) | the 2 paused runs | M | I: identifiability from positives |
-| 3 | **Prior-calibrated ψ** (new): ψ = e^{s(r,ℓ) − s(r,none)} with a per-label bias b_ℓ shared across words, or likelihood vs uniform rather than π | 2 | same as 2 inside InfoNCE; cheaper to keep | eval: refit only b_ℓ on frozen G1SP (minutes), then 1 run | S → M | readout normalisation as a design variable (M1) |
+| 3 | **Prior-calibrated ψ** (rejected as an eval-time fix, §5.1): ψ = e^{s(r,ℓ) − s(r,none)} with a per-label bias b_ℓ shared across words, or likelihood vs uniform rather than π | 2 | same as 2 inside InfoNCE; cheaper to keep | eval: refit only b_ℓ on frozen G1SP (minutes), then 1 run | S → M | readout normalisation as a design variable (M1) |
 | 4 | **Caption-graph cleanup** (new): "N1 of N2" → N2 when N1 is a measure/part/collective noun; drop pronouns; "with" as attribute edge | 5 | fewer junk triples; relation term usable; SC-PSG replace-rel up | eval-only rescoring of G1SP with the new graphs; then 1 run | S → M | text graph family |
 | 5 | **Benchmark hygiene** (new): report text-only next to every compositional score; primary = SugarCrepe/SC-PSG replace-*, Winoground; ARO/SVO as text-prior diagnostics | 3 | no model change; honest targets | none (reporting) | S | R |
 | 6 | **Channel decoupling** (new): auxiliary InfoNCE on sim alone (weight .5) | 4 | sim-alone rsum 48 → ~330 while full ≥ 359; composition in t(c) reaches the score | 1 run | M | L |
-| 7 | **Hard-competitor batch sampler** (new; may count as data prep → your decision) | 2 | relation incentive ×3–10 (d2 offline first: Jaccard ≥ .5) | offline d2 with Jaccard ≥ .5 batches (S); then 1 run | S → M | I: which competitors identify which generators |
+| 7 | **Hard-competitor batch sampler** (new; may count as data prep → your decision) | 2 | offline §5.1: incentive ×1.9 at Jaccard .25, dS spread unchanged (weak) | offline d2 with Jaccard ≥ .5 batches (S); then 1 run | S → M | I: which competitors identify which generators |
 | 8 | **C4 modifiers / C2 attribute binding**: adjective → object factors in the readout (adjectives are off; centring suppresses them) | 2, 5 | SC-PSG swap/replace-att (.68/.64 = pooled) up | 1 run | M | G (attribute edges) |
 | 9 | **A1 ceiling**: CLIP text tower fine-tuned against our frozen image side | bar | sets the text-side headroom on the same image side | 1 run | M | reference row |
-| 10 | **π-leak fix** behind a flag (new) | 7 | ≤ 1 rsum | eval-only | S | hygiene |
+| 10 | **π-leak fix** behind a flag (new) | 7 | measured: ≤ 0.1 rsum (§5.1) | eval-only | S | hygiene |
 | 11 | **Effects / post-selection readout** T = Σ π tr(Eρ) = p₀ (step-8 plan) | 8, 2 | gives a normalised, budgeted relation readout; p₀ as confidence | after 2/3 settle the gauge question | L | M1 directly |
 | 12 | **PSG vs REACT++ graph separation** on the same test pool (spec gap) | 6 | splits graph quality from TN capacity | eval-only | S | G |
 | 13 | **Crop-based φ** (new): log φ uses the CLIP crop through a learned map, not the 32-d leaf | 6 | alignment content .70 → ~.9; recall up a few points | 1 run | M | — |
@@ -156,12 +162,52 @@ Cost: S = eval-only or < 2 GPU-h; M = one 150-epoch run (~1 pool day); L = code 
 | — | **Matched MLP control** | — | dropped by the user 2026-11-25; listed for completeness | — | — | — |
 | — | **Distillation, extra data** | — | need your decision (out of scope rules) | — | — | — |
 
-Proposed order: 5 and 10 now (free); 3-eval, 4-eval, 7-offline (eval-only, < 2 GPU-h together); then runs 1 and 2 in parallel on the
-one pool node, 6 next. Nothing launched without approval.
+Proposed order (updated after §5.1): 5 and 10 done/free; 3, 4 and 7 checked eval-only (below); next runs 1 and 2 in parallel on one
+pool node, 6 after. Nothing launched without approval.
+
+### 5.1 Eval-only checks of solutions 3, 4, 7, 10 (frozen G1SP, 2026-12-09)
+
+`tools/tn/diag_fix.py`, `results/tn/diag/fix_g1sp.json`. Retrieval = PSG-pool rsum of sim + γS; relabel / reverse = graph choice
+with the caption's own image (chance .5); SC-PSG = full / structural-term-only accuracy. Selection on val; test shown for reference.
+
+| ψ variant (orig graphs) | val rsum | val relabel | val reverse | test rsum | SC swap-obj | SC replace-rel |
+|---|---|---|---|---|---|---|
+| base (as trained) | **375.3** | .46 | **.59** | **361.6** | .614 / .371 | .667 / .486 |
+| train-only prior (π-leak fix, #10) | 375.2 | .46 | .59 | 361.6 | .614 / .371 | .667 / .490 |
+| uniform normaliser | 362.3 | .46 | .59 | 351.1 | .604 / .361 | .644 / .431 |
+| s + 0.25 log π (#3) | 358.0 | .88 | .42 | 341.7 | .644 / .569 | .663 / .472 |
+| s + 0.5 log π | 349.7 | .91 | .42 | 328.3 | .644 / .599 | .668 / .474 |
+| s + 1.0 log π | 346.4 | **.91** | .42 | 323.9 | .634 / .599 | .667 / .465 |
+| column-centred s | 373.8 | .56 | .56 | 359.8 | .634 / .470 | .662 / .488 |
+| cleaned caption graphs, base ψ (#4) | 367.2 | .45 | .59 | 351.1 | .604 / .361 | .659 / .482 |
+
+- **#10 π leak: no effect** (≤ 0.1 rsum). Keep the train-only prior for hygiene; it explains nothing.
+- **#3 prior calibration moves graph choice, not grounding.** Adding κ log π takes relabel choice from .46 to .88–.91, so the
+  base model's below-chance relabel score was the pmi rare-predicate bonus (§0 item 2). But the same correction drops reverse choice
+  to .42 (below chance), costs 17–29 val rsum, and leaves SC-PSG replace-rel unchanged (full .663–.668, structural .47). A random
+  relabel mostly swaps in a rarer predicate, so a frequency prior wins that test without reading the image. No ψ variant beats
+  base on val retrieval; column centring is the only near-neutral one (−1.5 val rsum, relabel .56). **Conclusion: the frozen ψ holds
+  no image-grounded relation signal that a re-normalisation can expose; #3 as an eval-time fix is rejected, and the case for #2
+  (training ψ on positives) rests on changing what is learned, not how it is normalised.**
+- **#4 graph cleanup (eval-only) hurts**: "of"-triples 16 % → 4.9 %, mean triples 1.97 → 1.63, but val rsum −8 and no SC gain. The
+  model was trained on the uncleaned graphs, so this is a train/test mismatch; it does not test cleaned-graph training. Low
+  priority; fold it into run 2 only if that run is approved.
+- **#7 batch sampler, offline (train images, 40 batches of 512 per cell):**
+
+| pool | batches | mean Jaccard | relation incentive | Δloss (rel-off − full) | in-batch R@1 full / rel-off | dS spread |
+|---|---|---|---|---|---|---|
+| 2k | random | .095 | .0029 | .040 | .723 / .711 | .0068 |
+| 2k | class-kNN | .185 | .0036 | .050 | .619 / .606 | .0066 |
+| 8k | random | .091 | .0029 | .046 | .723 / .711 | .0068 |
+| 8k | class-kNN | .250 | .0055 | .060 | .510 / .493 | .0073 |
+
+kNN batches from an 8k pool reach Jaccard .25 (not the .5 the plan asked for) and raise the incentive ×1.9, but the relation term's
+  score spread stays ~.007 and it is worth ~1.5 R@1 points in every batch type. Predicted effect of a sampler run: **weak** (well
+  below the ×3–10 hoped for); larger pools would raise the Jaccard further. Demoted below runs 1, 2 and 6.
 
 ## 6. Data and code
 - `tools/tn/diag_run.py` parts: gamma, d1 (exact interaction share via a null word and per-word variants), d2 (batch losses,
   incentive, gradient norms), d3 (ψ heatmap vs image-level PMI), pairs (text-only / pooled / full / rel-off per item), examples.
-- `results/tn/diag/*.json`; configs `results/tn/diag/{g1sp_scpsg,ltneg_pairs}.yaml`; chains `chain.sh`, `chainC.sh`.
+- `results/tn/diag/*.json`; configs `results/tn/diag/{g1sp_scpsg,ltneg_pairs}.yaml`; chains `chain.sh`, `chainC.sh`, `chainD.sh`; `tools/tn/diag_fix.py` → `fix_g1sp.json` (§5.1).
 - Sanity: d1 all-null caption → 0 exactly; head vs encoder max diff 7.7e-7; d1 ltneg full rsum 325.9 reproduces the logged 325.1
   (tie handling).
