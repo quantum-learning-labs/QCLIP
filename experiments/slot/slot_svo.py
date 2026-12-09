@@ -55,6 +55,8 @@ ap.add_argument('--ema', type=float, default=0.0)   # >0: exponential moving ave
 ap.add_argument('--noun_ansatz', default='hea', choices=['hea', 'msp'])   # msp: exact minimal noun state, 2D-1 angles (Mottonen RY tree + phases), no redundant directions
 ap.add_argument('--noun_alloc', default=''); ap.add_argument('--verb_alloc', default='')   # 'beta:Lmin': word w gets ceil(L * (N_w/N_max)^beta) layers (>= Lmin), N_w = train occurrences
 ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr', type=float, default=0.0); ap.add_argument('--noun_lr', type=float, default=0.0)   # verb angle init scale (0.01 = near identity, lazy) / separate verb LR (0 = --lr)
+ap.add_argument('--entpow', action='store_true')   # with --evalck: per-verb entangling power (linear entropy of rho_A on Haar / training product inputs), distance from the product input, verb-negative accuracy
+ap.add_argument('--evalck', default='')   # checkpoint: no training; test evaluation only -> <out>.json
 ap.add_argument('--fisher', default='')   # checkpoint: no training; per-word Jacobian ranks, data Fisher spectra, per-word train/val accuracy -> <out>.json
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
@@ -274,6 +276,9 @@ def evaluate(split):
         b = d.iloc[a:a + 512]; caps = list(b.cap)
         P.append(model.pair(caps, torch.tensor(b.pi.values))); N.append(model.pair(caps, torch.tensor(b.ni.values)))
     res['std'] = acc(torch.cat(P), torch.cat(N))
+    Pc, Nc = torch.cat(P), torch.cat(N)
+    for ty in ('subj', 'verb', 'obj'):   # std accuracy by negative type (SVO-Probes: which slot the negative image changes)
+        mk = torch.tensor(d[f'{ty}_neg'].values.astype(bool), device=Pc.device); res[f'std_{ty}'] = acc(Pc[mk], Nc[mk]); res[f'std_{ty}_n'] = int(mk.sum())
     if args.anc or args.anc_noun: res['p0_mean'] = torch.cat([(model.text_raw if hasattr(model, 'text_raw') else model.text)(list(d.cap.iloc[k:k + 512])).abs().pow(2).sum(-1) for k in range(0, len(d), 512)]).mean().item()
     for name in (['val_swap_full'] if split == 'val' else ['swap_full', 'swap95']):
         d = swaps[name]; key = name.replace('val_', '')
@@ -412,7 +417,39 @@ def fisher_analysis():                                          # per-word geome
                 d_[f'n_{split}'] = n_[ids].tolist(); d_[f'acc_{split}'] = (s_[ids] / n_[ids].clamp_min(1)).tolist()
     out['nouns'], out['verbs'] = nouns_out, verbs_out; out['seconds'] = time.time() - t0
     json.dump(out, open(args.out + '.json', 'w')); print('FISHER done', f'{out["seconds"]:.0f}s', flush=True)
+@torch.no_grad()
+def entpow(K=256):
+    model.eval(); g = torch.Generator().manual_seed(0); iv = {v: k for k, v in verbs.items()}
+    def apply(v, S_, O_):                                       # verb v on product inputs S_ (x) O_ (ancilla post-selected), unit output
+        xy = torch.einsum('ca,cb->cab', model.roled(S_, 0), model.roled(O_, 1)).reshape(len(S_), -1)
+        Pv = (model.verb[v] * model.vmask[v])[None].expand(len(S_), *model.verb.shape[1:])
+        if args.anc:
+            xy = F.pad(xy[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(S_), -1)
+            out = circuit_apply(Pv, 2 * NQ + args.anc, xy).reshape(len(S_), DIM * DIM, -1)[:, :, 0]
+        else: out = circuit_apply(Pv, 2 * NQ, xy)
+        return F.normalize(out, dim=-1), F.normalize(torch.einsum('ca,cb->cab', model.roled(S_, 0), model.roled(O_, 1)).reshape(len(S_), -1), dim=-1)
+    def lin(t):
+        t = t.reshape(len(t), DIM, DIM); rA = torch.einsum('cab,cdb->cad', t, t.conj()); return (1 - torch.einsum('cad,cda->c', rA, rA).real)
+    haar = lambda n: F.normalize(torch.randn(n, DIM, dtype=torch.complex64, generator=g), dim=-1).to(dev)
+    trc = sets['train'].cap.tolist(); d = sets['test']; d = d[d.verb_neg.astype(bool)]
+    P = model.pair(list(d.cap), torch.tensor(d.pi.values)); N = model.pair(list(d.cap), torch.tensor(d.ni.values)); vc = torch.tensor([c[1] for c in d.cap], device=P.device)
+    out = []
+    for v in range(len(verbs)):
+        if v >= model.verb.shape[0]: break
+        t, _ = apply(v, haar(K), haar(K)); e_h = lin(t).mean().item()
+        ctx = [c for c in trc if c[1] == v][:K]; e_c = dev_c = None
+        if ctx:
+            Ps, _, Po = model.gather(ctx); t, p = apply(v, model.nstate(Ps), model.nstate(Po))
+            e_c = lin(t).mean().item(); dev_c = (1 - (p.conj() * t).sum(-1).abs().pow(2)).mean().item()
+        m = vc == v
+        out.append({'verb': iv[v], 'n_train': int(NV_[v]), 'e_haar': e_h, 'e_ctx': e_c, 'dev_ctx': dev_c, 'n_test_vneg': int(m.sum()),
+                    'acc_test_vneg': acc(P[m], N[m]) if m.any() else None})
+    model.train(); return out
 if args.fisher: fisher_analysis(); raise SystemExit
+if args.evalck:
+    model.load_state_dict(torch.load(args.evalck, map_location=dev)); r = {'evalck': args.evalck, 'split_id': record['id'], 'test': evaluate('test'), 'args': vars(args)}
+    if args.entpow: r['entpow'] = entpow()
+    json.dump(r, open(args.out + '.json', 'w'), indent=1); print('TEST', r['test'], flush=True); raise SystemExit
 if args.diag:
     assert args.readout == 'ps', '--diag assumes pure caption states'
     model.load_state_dict(torch.load(args.diag, map_location=dev)); r = {'diag': args.diag, 'split_id': record['id'], 'geom': diagnose(), 'args': vars(args)}
