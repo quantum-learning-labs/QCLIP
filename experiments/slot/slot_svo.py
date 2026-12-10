@@ -54,6 +54,9 @@ ap.add_argument('--ema', type=float, default=0.0)   # >0: exponential moving ave
 # ansatz size per word (all extra layers are identity at angle 0, so smaller ansatze are nested in larger ones)
 ap.add_argument('--noun_ansatz', default='hea', choices=['hea', 'msp'])   # msp: exact minimal noun state, 2D-1 angles (Mottonen RY tree + phases), no redundant directions
 ap.add_argument('--noun_alloc', default=''); ap.add_argument('--verb_alloc', default='')   # 'beta:Lmin': word w gets ceil(L * (N_w/N_max)^beta) layers (>= Lmin), N_w = train occurrences
+ap.add_argument('--verbwire', type=int, default=0)   # >0: verb = its own QV-qubit state (O(1) init) between the noun slots; one verb-independent coupling circuit W
+ap.add_argument('--wl', type=int, default=2); ap.add_argument('--winit', type=float, default=0.3)   # W layers and init scale (verbwire)
+ap.add_argument('--vinit_ent', type=float, default=-1.0)   # >= 0: init scale of the verb's entangling angles (CRZ, XX), --vinit then sets only the U3 angles
 ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr', type=float, default=0.0); ap.add_argument('--noun_lr', type=float, default=0.0)   # verb angle init scale (0.01 = near identity, lazy) / separate verb LR (0 = --lr)
 ap.add_argument('--entpow', action='store_true')   # with --evalck: per-verb entangling power (linear entropy of rho_A on Haar / training product inputs), distance from the product input, verb-negative accuracy
 ap.add_argument('--evalck', default='')   # checkpoint: no training; test evaluation only -> <out>.json
@@ -112,9 +115,9 @@ print('rows', {k: len(v) for k, v in sets.items()}, {k: len(v) for k, v in swaps
       'no-object captions', int((pool.obj.map(w) == '<none>').sum()), flush=True)
 
 # ---------------- model: qubit circuits (as slot_vqc.py)
-NQ = args.nq; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
+NQ = args.nq; DIM = 2 ** NQ; DV = 2 ** args.verbwire; NP_ENT = 5 if args.ent == 'crzxx' else 4
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
-BITS = {n: bits(n).to(dev) for n in range(1, 2 * NQ + 4)}
+BITS = {n: bits(n).to(dev) for n in range(1, 2 * NQ + 4 + args.verbwire)}
 def u3(t):
     th, ph, la = t[..., 0], t[..., 1], t[..., 2]
     c, s_ = torch.cos(th / 2).to(CD), torch.sin(th / 2).to(CD)
@@ -165,19 +168,25 @@ class SlotSVO(nn.Module):
     def __init__(s):
         super().__init__()
         s.noun = nn.Parameter(torch.randn(len(nouns), 2 * DIM - 1) if args.noun_ansatz == 'msp' else torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
-        s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * args.vinit)
+        s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * args.vinit) if not args.verbwire else nn.Parameter(torch.randn(len(verbs), args.Lverb, args.verbwire, NP_ENT))
+        if args.verbwire: s.wc = nn.Parameter(torch.randn(1, args.wl, 2 * NQ + args.verbwire, NP_ENT) * args.winit)
+        if args.vinit_ent >= 0:
+            with torch.no_grad(): s.verb[..., 3:] *= args.vinit_ent / args.vinit
         lay = lambda Lw, Lmax: (torch.arange(Lmax)[None] < Lw[:, None]).float()[:, :, None, None]
         s.register_buffer('vmask', lay(alloc(args.verb_alloc, NV_, args.Lverb), args.Lverb), persistent=False)
         s.register_buffer('nmask', lay(alloc(args.noun_alloc, NN_, args.L), args.L) if args.noun_ansatz == 'hea' else torch.ones(len(nouns), 1), persistent=False)
         s.ovr = None                                            # (subject, verb, object) per-caption parameter copies (Fisher analysis)
         if args.roles: s.role = nn.Parameter(torch.randn(2, args.Lrole, NQ, NP_ENT) * args.roles)   # [subject, object]
-        s.feat = Feat(); s.ln = nn.LayerNorm(s.feat.dim()); s.img = nn.Linear(s.feat.dim(), 2 * DIM * DIM * {'local': 2, 'localre': 3}.get(args.readout, 1))
+        s.feat = Feat(); s.ln = nn.LayerNorm(s.feat.dim()); s.img = nn.Linear(s.feat.dim(), 2 * (DIM * DIM * {'local': 2, 'localre': 3}.get(args.readout, 1) + (DV * DV + (DIM * DIM * (DV - 1) if args.readout == 'localre' else 0) if args.verbwire else 0)))
     def image(s, idx):
         v = torch.view_as_complex(s.img(F.dropout(s.ln(s.feat(idx)), args.drop, s.training)).reshape(len(idx), -1, 2).contiguous())
         nrm = lambda x: x / x.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
         if args.readout in ('local', 'localre'):                # [i, 2 slots, DIM, DIM] Hermitian, flattened; + global unit state for localre
-            M = v[:, :2 * DIM * DIM].reshape(len(idx), 2, DIM, DIM); H = nrm((0.5 * (M + M.conj().transpose(-1, -2))).reshape(len(idx), -1))
-            return H if args.readout == 'local' else torch.cat([H, nrm(v[:, 2 * DIM * DIM:])], -1)
+            M = v[:, :2 * DIM * DIM].reshape(len(idx), 2, DIM, DIM); H = (0.5 * (M + M.conj().transpose(-1, -2))).reshape(len(idx), -1); k = 2 * DIM * DIM
+            if args.verbwire:                                   # + Hermitian observable on the verb register, joint unit Frobenius over A, B, V
+                Mv = v[:, k:k + DV * DV].reshape(len(idx), DV, DV); H = torch.cat([H, (0.5 * (Mv + Mv.conj().transpose(-1, -2))).reshape(len(idx), -1)], -1); k += DV * DV
+            H = nrm(H)
+            return H if args.readout == 'local' else torch.cat([H, nrm(v[:, k:])], -1)
         return nrm(v)
     def text(s, caps):                                          # --normtrain: unit caption state in training AND evaluation (no norm / p0 prior anywhere)
         t = s.text_raw(caps); return t / t.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12) if args.normtrain else t
@@ -188,6 +197,9 @@ class SlotSVO(nn.Module):
         return g(c[:, 0]), s.verb[c[:, 1]] * s.vmask[c[:, 1]], g(c[:, 2])
     def text_raw(s, caps):
         Ps, Pv, Po = s.ovr if s.ovr is not None else s.gather(caps)
+        if args.verbwire:                                       # |s> (x) |v> (x) |o>, then the shared coupling W (verb-independent)
+            xyz = torch.einsum('ca,cv,cb->cavb', s.roled(s.nstate(Ps), 0), circuit(Pv, args.verbwire)[:, :, 0], s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)
+            return circuit_apply(s.wc.expand(len(caps), *s.wc.shape[1:]), 2 * NQ + args.verbwire, xyz)
         xy = torch.einsum('ca,cb->cab', s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)
         if args.anc:                                                # xy (x) |0..0>_anc, verb on 6+anc qubits, keep the anc = 0 branch
             xy = F.pad(xy[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
@@ -200,12 +212,16 @@ class SlotSVO(nn.Module):
         xy = F.pad(torch.einsum('ca,cb->cab', s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
         return circuit_apply(Pv, 2 * NQ + args.anc, xy).reshape(len(caps), DIM * DIM, -1)
     def rho(s, caps):                                           # reduced states of the unit caption state: subject wires A, object wires B
+        if args.verbwire:                                       # subject A, verb V, object B
+            t = F.normalize(s.text(caps), dim=-1).reshape(len(caps), DIM, DV, DIM)
+            return torch.einsum('cavb,cdvb->cad', t, t.conj()), torch.einsum('cavb,cave->cbe', t, t.conj()), t.reshape(len(caps), -1), torch.einsum('cavb,cawb->cvw', t, t.conj())
         t = F.normalize(s.text(caps), dim=-1).reshape(len(caps), DIM, DIM)
         return torch.einsum('cab,cdb->cad', t, t.conj()), torch.einsum('cab,cae->cbe', t, t.conj()), t.reshape(len(caps), -1)
     def local(s, caps, h, diag=False):                          # tr(rho_A H_A) + tr(rho_B H_B) [+ Re<t^|i>]; diag: matched pairs (caption c with image c)
-        rA, rB, t = s.rho(caps); H = h[:, :2 * DIM * DIM].reshape(len(h), 2, DIM, DIM); e = 'cad,cda->c' if diag else 'cad,ida->ci'
-        out = (torch.einsum(e, rA, H[:, 0]) + torch.einsum(e, rB, H[:, 1])).real
-        if args.readout == 'localre': g = h[:, 2 * DIM * DIM:]; out = out + ((t.conj() * g).sum(-1) if diag else torch.einsum('cx,ix->ci', t.conj(), g)).real
+        R_ = s.rho(caps); rA, rB, t = R_[:3]; H = h[:, :2 * DIM * DIM].reshape(len(h), 2, DIM, DIM); e = 'cad,cda->c' if diag else 'cad,ida->ci'
+        out = (torch.einsum(e, rA, H[:, 0]) + torch.einsum(e, rB, H[:, 1])).real; k = 2 * DIM * DIM
+        if args.verbwire: out = out + torch.einsum(e, R_[3], h[:, k:k + DV * DV].reshape(len(h), DV, DV)).real; k += DV * DV
+        if args.readout == 'localre': g = h[:, k:]; out = out + ((t.conj() * g).sum(-1) if diag else torch.einsum('cx,ix->ci', t.conj(), g)).real
         return out
     def score(s, caps, h):
         if args.readout in ('local', 'localre'): return s.local(caps, h)
