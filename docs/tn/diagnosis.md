@@ -34,7 +34,7 @@ Checkpoints: G1SP = `tn_s7e_g1sp_s0c` (PSG, image graph TN + structural readout,
    batches raise the relation incentive only ×1.9. None is a fix on its own; runs 1 (direct word path) and 2 (pos_ml) stay first.
 7. **Training runs (§5.2):** the direct word path closes the recall gap (373.0 > BoW 370.5) with swap_full .995, but the tree
    path then carries no image information (rsum 3.6 alone): order is learned as a caption prior from the text-side negatives. Step 9
-   pos_ml (1 seed) removes the predicate bias only to chance and the model switches the structural term off (γ .011, rsum −12).
+   pos_ml (2 seeds): relabel choice stays at chance, the model switches the structural term off (γ ≈ .01) and rsum drops 12–28.
 
 ## 1. The model as implemented
 
@@ -237,19 +237,19 @@ Interaction share of the tree path .57 (median; ltneg .45).
   Thesis link: a contrastive readout over (text graph) x (image) identifies order only where the negatives vary it on the image
   side (requirement I) — none of our image-side negatives does.
 
-**#2 step 9 pos_ml** (G1SP recipe + positive-only ML of p(l|r), weight 1; seed 1 done, seed 0 re-running on HPC after an OOM):
+**#2 step 9 pos_ml** (G1SP recipe + positive-only ML of p(l|r), weight 1; 2 seeds; seed 0 re-run on HPC after an OOM):
 
-| | G1SP s0c | G1SP s1b | **pos_ml s1** |
-|---|---|---|---|
-| PSG rsum | 361.5 | 357.8 | 345.4 |
-| γ (structural weight) | .318 | .653 | **.011** |
-| graph choice, structural term: relabel / reverse / wrong class | .475 / .549 / .737 | .443 / .535 / .752 | .505 / .416 / .482 |
-| SC-PSG (ties wrong) swap-obj / replace-rel; rel-off replace-rel | .396 / .380; .381 | .337 / .415; .416 | .446 / .380; .381 |
+| | G1SP s0c | G1SP s1b | **pos_ml s0** | **pos_ml s1** |
+|---|---|---|---|---|
+| PSG rsum | 361.5 | 357.8 | 333.1 | 345.4 |
+| γ (structural weight) | .318 | .653 | **.015** | **.011** |
+| graph choice, structural term: relabel / reverse / wrong class | .475 / .549 / .737 | .443 / .535 / .752 | .439 / .410 / .472 | .505 / .416 / .482 |
+| SC-PSG (ties wrong) swap-obj / replace-rel; rel-off replace-rel | .396 / .380; .381 | .337 / .415; .416 | .376 / .389; .391 | .446 / .380; .381 |
 
-- As predicted, pos_ml removes the rare-predicate bias (relabel .44–.48 → .505), but only to chance; reverse falls to .42.
-- The contrastive loss answers the ML term by switching the structural term off (γ .32–.65 → .011) and object alignment degrades
-  (wrong-class choice .74 → .48): the struct readout stops contributing (rel-off = full), retrieval −12 to −16.
-- Seed 0 pending; with one seed the verdict is **negative**: ML on positives does not ground relations inside this readout.
+- pos_ml does not lift relabel choice above chance (.44 / .51 vs G1SP .44–.48); reverse falls to .41–.42.
+- The contrastive loss answers the ML term by switching the structural term off (γ .32–.65 → .011–.015, both seeds) and object alignment degrades
+  (wrong-class choice .74 → .48): the struct readout stops contributing (rel-off = full), retrieval −12 to −28.
+- Verdict (2 seeds): **negative**. ML on positives does not ground relations inside this readout; the contrastive loss drops the readout instead.
 
 ## 6. Data and code
 - `tools/tn/diag_run.py` parts: gamma, d1 (exact interaction share via a null word and per-word variants), d2 (batch losses,
