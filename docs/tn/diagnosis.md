@@ -285,6 +285,26 @@ New measurement (`tools/tn/s10_relinfo.py`, `results/tn/diag/s10_relinfo.json`):
 - History corrections: solution 8 (adjective factors) was run in 8A as `tn_s8_nceadj_s0` (SC-PSG replace-att .463 vs .375, one seed; not carried into G1SP);
   solution 12 (PSG vs REACT++) was run in 7B (GT-trained models on REACT graphs: G1 332.4 → 299.1; REACT triplet recall .245).
 
+### 5.4 Go/no-go probe: what do the images add beyond the nouns? (2026-12-10)
+
+Small trained classifiers (`tools/tn/s11_relprobe.py`, tn-step10 61fadab; `results/tn/step10/s11_relprobe.json`), PSG train images, test on coco_psg
+images (13.6k edges, 21k caption triples; dev = 10 % of train images). Cross-entropy in nats / accuracy.
+
+| probe | nouns only | + box geometry | + geometry + CLIP crops | image gain |
+|---|---|---|---|---|
+| A image predicate (56) | 1.568 / .506 | 1.467 / .539 | 1.387 / .565 | −.18 nats, +6 pts |
+| D image direction (given predicate), all | .253 / .868 | .230 / .894 | .235 / .894 | +2.6 pts |
+| D image direction, ambiguous edges (44 %) | .482 / .741 | .444 / .791 | .449 / .792 | +5 pts (geometry) |
+| B caption relation word (top 300, 94 % of triples) | 2.108 / .497 | – | + whole-image CLIP: 1.978 / .520 | −.13 nats, +2 pts |
+| C caption direction (given relation word) | .159 / .936 | – | + whole-image CLIP: .154 / .939 | +.3 pts |
+
+- Captions, the only supervision the model gets, fix role order from the nouns and the relation word in 94 % of triples, and the image adds +.3 pts:
+  **there is no direction signal in the training captions for any readout to learn.** Reverse ≥ .65 is out of reach from caption supervision.
+- Relation labels: the image adds a real but small amount (.13–.18 nats; most of it geometry + crops, not class pairs). The whole-image probe B has no
+  localisation, so it is a lower bound.
+- Against the go/no-go rule (≥ .3 nats or ≥ 5 pts on ambiguous directions): image-side direction just meets 5 pts, but on PSG labels, not on captions;
+  predicate info is below .3 nats. Verdict: **no-go for direction; weak for relation labels** (expected effect on SC replace-rel small).
+
 ## 6. Data and code
 - `tools/tn/diag_run.py` parts: gamma, d1 (exact interaction share via a null word and per-word variants), d2 (batch losses,
   incentive, gradient norms), d3 (ψ heatmap vs image-level PMI), pairs (text-only / pooled / full / rel-off per item), examples.
