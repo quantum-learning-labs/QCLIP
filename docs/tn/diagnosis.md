@@ -35,6 +35,10 @@ Checkpoints: G1SP = `tn_s7e_g1sp_s0c` (PSG, image graph TN + structural readout,
 7. **Training runs (§5.2):** the direct word path closes the recall gap (373.0 > BoW 370.5) with swap_full .995, but the tree
    path then carries no image information (rsum 3.6 alone): order is learned as a caption prior from the text-side negatives. Step 9
    pos_ml (2 seeds): relabel choice stays at chance, the model switches the structural term off (γ ≈ .01) and rsum drops 12–28.
+8. **The loss is not the binding limit; the data is (§5.3).** Likelihood, captioner and positive-only ML objectives (8A, 8B, 8D, 9)
+   ground relation direction no better than InfoNCE. In the training data the two nouns already fix direction in 80–89 % of
+   edges and remove 23–44 % of the relation entropy, so any objective sees almost no image-side direction signal. Only image-side
+   graph negatives (7B) supply it (requirement I).
 
 ## 1. The model as implemented
 
@@ -148,11 +152,11 @@ Cost: S = eval-only or < 2 GPU-h; M = one 150-epoch run (~1 pool day); L = code 
 | 5 | **Benchmark hygiene** (new): report text-only next to every compositional score; primary = SugarCrepe/SC-PSG replace-*, Winoground; ARO/SVO as text-prior diagnostics | 3 | no model change; honest targets | none (reporting) | S | R |
 | 6 | **Channel decoupling** (new): auxiliary InfoNCE on sim alone (weight .5) | 4 | sim-alone rsum 48 → ~330 while full ≥ 359; composition in t(c) reaches the score | 1 run | M | L |
 | 7 | **Hard-competitor batch sampler** (new; may count as data prep → your decision) | 2 | offline §5.1: incentive ×1.9 at Jaccard .25, dS spread unchanged (weak) | offline d2 with Jaccard ≥ .5 batches (S); then 1 run | S → M | I: which competitors identify which generators |
-| 8 | **C4 modifiers / C2 attribute binding**: adjective → object factors in the readout (adjectives are off; centring suppresses them) | 2, 5 | SC-PSG swap/replace-att (.68/.64 = pooled) up | 1 run | M | G (attribute edges) |
+| 8 | **C4 modifiers / C2 attribute binding** (already run: 8A `nceadj`, replace-att .463 vs .375, §5.3): adjective → object factors in the readout (adjectives are off; centring suppresses them) | 2, 5 | SC-PSG swap/replace-att (.68/.64 = pooled) up | 1 run | M | G (attribute edges) |
 | 9 | **A1 ceiling**: CLIP text tower fine-tuned against our frozen image side | bar | sets the text-side headroom on the same image side | 1 run | M | reference row |
 | 10 | **π-leak fix** behind a flag (new) | 7 | measured: ≤ 0.1 rsum (§5.1) | eval-only | S | hygiene |
 | 11 | **Effects / post-selection readout** T = Σ π tr(Eρ) = p₀ (step-8 plan) | 8, 2 | gives a normalised, budgeted relation readout; p₀ as confidence | after 2/3 settle the gauge question | L | M1 directly |
-| 12 | **PSG vs REACT++ graph separation** on the same test pool (spec gap) | 6 | splits graph quality from TN capacity | eval-only | S | G |
+| 12 | **PSG vs REACT++ graph separation** (already run in 7B, §5.3) | 6 | splits graph quality from TN capacity | eval-only | S | G |
 | 13 | **Crop-based φ** (new): log φ uses the CLIP crop through a learned map, not the 32-d leaf | 6 | alignment content .70 → ~.9; recall up a few points | 1 run | M | — |
 | 14 | **B6 type-raising** (root types → one sentence space) | 1 | replaces root collapse; small recall effect | 1 run | M | generator family |
 | 15 | **Step 11 soft composition** (inside algorithm over parses) | parse brittleness | robustness, not identifiability; M2 data point (projective tractability boundary) | design exists; L | L | M2 |
@@ -250,6 +254,36 @@ Interaction share of the tree path .57 (median; ltneg .45).
 - The contrastive loss answers the ML term by switching the structural term off (γ .32–.65 → .011–.015, both seeds) and object alignment degrades
   (wrong-class choice .74 → .48): the struct readout stops contributing (rel-off = full), retrieval −12 to −28.
 - Verdict (2 seeds): **negative**. ML on positives does not ground relations inside this readout; the contrastive loss drops the readout instead.
+
+### 5.3 Is the contrastive loss the limit? (2026-12-10)
+
+Objectives other than in-batch contrast have already been tried, and none grounded relation direction:
+
+| objective (step) | rsum PSG | relabel | reverse |
+|---|---|---|---|
+| InfoNCE, G1SP (7E) | 361.5 | .44–.48 (struct) | .54–.55 (struct) |
+| literal likelihood P(w given rest, I), no contrast (8A) | 191.8 | .70 | .56 |
+| transformer captioner P(c given I), no contrast (8A control) | 398.9 | .55 | .51 |
+| prediction / left-to-right likelihood through the CCG TN (8B, 8D) | image collapses or language prior only | – | – |
+| positive-only ML on ψ (step 9; ψ gets the ML gradient whatever γ is) | 333–345 | .44–.51 (struct) | .41–.42 |
+
+New measurement (`tools/tn/s10_relinfo.py`, `results/tn/diag/s10_relinfo.json`): how much the two nouns already determine, train counts → test.
+
+| | prior | from the noun / class pair | direction from nouns (+ relation) |
+|---|---|---|---|
+| PSG image edges (56 predicates): top-1 / cross-entropy | .20 / 2.97 nats | .51 / 1.67 nats | .89 |
+| caption triples (5021 relation words): top-1 / cross-entropy | .16 / 4.16 nats | .42 / 3.20 nats | .80 |
+
+- Direction is 80–89 % fixed by which noun is which. Only the remaining ~11–20 % of edges can carry an image-side direction signal, under any objective.
+- Under InfoNCE that signal needs same-noun competitors in the batch (P2). Under likelihood the caption context predicts the word, so the gradient goes into the
+  language prior (8A, 8D). Same cause, two symptoms: the natural data does not identify direction (requirement I), whatever the loss.
+- That is why image-side graph negatives (7B G1N: relabel .91, reverse .84) are the only thing that has worked: they supply exactly the missing counterfactual
+  (same nouns, different relation or direction).
+- Coarse box geometry did not add predictive power over the class pair here (sparse bins; a lower bound only, not a trained classifier).
+- Prior work: frequency bias in scene graphs (Zellers et al. 2018, Neural Motifs); bag-of-words behaviour of contrastive VLMs (Yuksekgonul et al. 2023).
+  The statement across objectives, as an identifiability condition on the training graphs, still needs a literature check before calling it new.
+- History corrections: solution 8 (adjective factors) was run in 8A as `tn_s8_nceadj_s0` (SC-PSG replace-att .463 vs .375, one seed; not carried into G1SP);
+  solution 12 (PSG vs REACT++) was run in 7B (GT-trained models on REACT graphs: G1 332.4 → 299.1; REACT triplet recall .245).
 
 ## 6. Data and code
 - `tools/tn/diag_run.py` parts: gamma, d1 (exact interaction share via a null word and per-word variants), d2 (batch losses,
