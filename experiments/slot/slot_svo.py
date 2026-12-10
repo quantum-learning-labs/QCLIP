@@ -56,6 +56,8 @@ ap.add_argument('--noun_ansatz', default='hea', choices=['hea', 'msp'])   # msp:
 ap.add_argument('--noun_alloc', default=''); ap.add_argument('--verb_alloc', default='')   # 'beta:Lmin': word w gets ceil(L * (N_w/N_max)^beta) layers (>= Lmin), N_w = train occurrences
 ap.add_argument('--verbwire', type=int, default=0)   # >0: verb = its own QV-qubit state (O(1) init) between the noun slots; one verb-independent coupling circuit W
 ap.add_argument('--vcoup', type=int, default=0); ap.add_argument('--vcinit', type=float, default=0.1)   # verbwire: + per-verb coupling circuit (layers, init scale) after W
+ap.add_argument('--freeze_coup', type=int, default=0)   # 1: W / C_v stay at init (the pre-fix behaviour of H1/H5/H6: they were missing from the optimiser)
+ap.add_argument('--vslot', type=float, default=0.0); ap.add_argument('--Lvslot', type=int, default=2)   # H8 (verbwire): per-verb local circuits on the subject / object noun slots (init scale, layers)
 ap.add_argument('--wl', type=int, default=2); ap.add_argument('--winit', type=float, default=0.3)   # W layers and init scale (verbwire)
 ap.add_argument('--vinit_ent', type=float, default=-1.0)   # >= 0: init scale of the verb's entangling angles (CRZ, XX), --vinit then sets only the U3 angles
 ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr', type=float, default=0.0); ap.add_argument('--noun_lr', type=float, default=0.0)   # verb angle init scale (0.01 = near identity, lazy) / separate verb LR (0 = --lr)
@@ -171,6 +173,7 @@ class SlotSVO(nn.Module):
         s.noun = nn.Parameter(torch.randn(len(nouns), 2 * DIM - 1) if args.noun_ansatz == 'msp' else torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
         s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * args.vinit) if not args.verbwire else nn.Parameter(torch.randn(len(verbs), args.Lverb, args.verbwire, NP_ENT))
         if args.verbwire: s.wc = nn.Parameter(torch.randn(1, args.wl, 2 * NQ + args.verbwire, NP_ENT) * args.winit)
+        if args.verbwire and args.vslot: s.vs = nn.Parameter(torch.randn(len(verbs), 2, args.Lvslot, NQ, NP_ENT) * args.vslot)   # [verb, subject/object, layer, qubit, gate]
         if args.verbwire and args.vcoup: s.vc = nn.Parameter(torch.randn(len(verbs), args.vcoup, 2 * NQ + args.verbwire, NP_ENT) * args.vcinit)
         if args.vinit_ent >= 0:
             with torch.no_grad(): s.verb[..., 3:] *= args.vinit_ent / args.vinit
@@ -200,7 +203,11 @@ class SlotSVO(nn.Module):
     def text_raw(s, caps):
         Ps, Pv, Po = s.ovr if s.ovr is not None else s.gather(caps)
         if args.verbwire:                                       # |s> (x) |v> (x) |o>, then the shared coupling W (verb-independent)
-            xyz = torch.einsum('ca,cv,cb->cavb', s.roled(s.nstate(Ps), 0), circuit(Pv, args.verbwire)[:, :, 0], s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)
+            ns, no = s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)
+            if args.vslot:                                      # H8: verb-indexed basis change on each noun slot (selectional preference)
+                vi = torch.tensor([c[1] for c in caps], device=dev)
+                ns = torch.einsum('cij,cj->ci', circuit(s.vs[vi, 0], NQ), ns); no = torch.einsum('cij,cj->ci', circuit(s.vs[vi, 1], NQ), no)
+            xyz = torch.einsum('ca,cv,cb->cavb', ns, circuit(Pv, args.verbwire)[:, :, 0], no).reshape(len(caps), -1)
             out = circuit_apply(s.wc.expand(len(caps), *s.wc.shape[1:]), 2 * NQ + args.verbwire, xyz)
             if args.vcoup: out = circuit_apply(s.vc[torch.tensor([c[1] for c in caps], device=dev)], 2 * NQ + args.verbwire, out)   # verb-indexed coupling (small angle)
             return out
@@ -281,7 +288,7 @@ if args.model == 'vqc' and args.R == 1:
 _mm = list(model.m) if args.R > 1 else [model]
 logit_scale = nn.Parameter(torch.tensor(math.log(1 / args.tau), device=dev), requires_grad=args.learntau)
 opt = torch.optim.AdamW([{'params': [p for m_ in _mm for p in (m_.noun,) + ((m_.role,) if getattr(args, 'roles', 0) and hasattr(m_, 'role') else ())], 'weight_decay': 0.0, 'lr': args.noun_lr or args.lr},
-                         {'params': [m_.verb for m_ in _mm], 'weight_decay': 0.0, 'lr': args.verb_lr or args.lr},
+                         {'params': [m_.verb for m_ in _mm] + [getattr(m_, k) for m_ in _mm for k in ('wc', 'vc', 'vs') if hasattr(m_, k) and not (args.freeze_coup and k != 'vs')], 'weight_decay': 0.0, 'lr': args.verb_lr or args.lr},
                          {'params': [p for m_ in _mm for p in list(m_.ln.parameters()) + list(m_.img.parameters())], 'weight_decay': args.wd, 'lr': args.img_lr or args.lr},
                          {'params': [p for m_ in _mm for p in m_.feat.parameters()], 'weight_decay': args.wd, 'lr': args.feat_lr or args.img_lr or args.lr},
                          {'params': [logit_scale], 'weight_decay': 0.0}], lr=args.lr)
