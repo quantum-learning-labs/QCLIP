@@ -2,12 +2,14 @@
 
 Report, 2026-12-10. Evidence: diagnosis §5.2–5.4 (`docs/tn/diagnosis.md`), steps 7B–9. Branches tn-diagnosis, tn-step10.
 
-## 1. Claim
+## 1. Claim (corrected 2026-12-10, after the geometry-only probe)
 
-On COCO captions with PSG graphs, relation direction (who does what to whom) is not identifiable from (caption, image) pairs. This is
-true under any training objective we tried, and it follows from a measured property of the training data, not from the TN, the readout
-or the loss: given the two nouns, the image carries almost no further information about the relation. A model that ignores relations
-and one that reads them correctly reach almost the same training loss.
+On COCO captions with PSG graphs, **no training loss can choose** a role-based reading of relations (for "riding": subject above object) over a
+noun-based one (a person on an animal). Both explain the training pairs equally well, because the nouns already fix the roles: the image
+carries almost no information about the relation beyond the nouns. The two readings differ only on arrangements the data does not contain,
+which is what ARO, SVO-swap and Winoground test. **The choice must come from the architecture.** Our model makes the noun-based shortcut
+available, so it takes it. The earlier wording ("no architecture can ground relations") was wrong: a relation head that cannot see the
+nouns can learn the role-based reading from ordinary data. Geometry alone predicts direction as well as the nouns do (§3).
 
 ## 2. Argument
 
@@ -55,6 +57,12 @@ and one that reads them correctly reach almost the same training loss.
   word path model (step 4c / run 1), the tree half alone scores rsum 3.6 but swap_full .996.
 - The readout learns edge presence and label frequencies: corr(log π, mean log ψ) = −.66.
 
+**Geometry alone carries the roles** (`tools/tn/s12_geomdir.py`, tn-step10; no class input; PSG test edges, direction given predicate):
+geometry 85.4 % (geometry + crops 86.7 %) vs nouns 86.8 %; on the 44 % noun-ambiguous edges 75.9 % vs nouns 74.1 %. Per predicate: on .92,
+over .94, standing on .98, sitting on .93, holding .93, parked/driving/walking on .98–1.0, looking at .78. Symmetric predicates are near
+chance, as expected: beside .63, attached to .64. So the role-based hypothesis is in the data, carried by the image geometry; what is
+missing is any loss pressure to prefer it over the noun shortcut.
+
 **The one thing that worked supplies the missing information.** Image-side graph negatives (7B G1N: relabel .91, reverse .84, rsum −9)
 are the true graph with one relation relabelled or reversed and the nouns kept. They make I(r; I | n) large in the training set by
 construction. That is data, not a model fix (user decision 2026-12-10).
@@ -99,10 +107,16 @@ Kamath et al. 2023 (the text encoder is the bottleneck).
 
 - One corpus (COCO captions, PSG graphs, our CCG caption-graph heuristic).
 - The probes are lower bounds on I(r; I | n): small MLPs; the caption probe uses the whole image without localising objects.
-- The bound concerns what the training loss rewards. A model can still generalise relations through an inductive bias learned where
-  they are identified; we found no such transfer.
+- The bound concerns what the training loss rewards, not what an architecture can represent. A noun-blind relation head (geometry + crops of
+  the aligned boxes, shared over classes) removes the shortcut. Then the role-based reading is the only one that explains the relation words,
+  and it transfers to reversed scenes by construction. This is the model change the result points to (thesis: requirement I fails for the
+  data, so the generator family must supply the bias). Risk: in step 9 the contrastive loss switched the structural term off (γ ≈ .01).
+  The head needs its own positive-only term and must be evaluated on its own, not only through γ.
 
 ## 7. Cheapest next tests
+
+0. **Model change:** a noun-blind geometry/crop relation head in the structural readout, trained by positive-only likelihood of the caption
+   relation words. One seed vs G1SP; pass: reverse ≥ .65, relabel ≥ .60, SC-PSG replace-rel +.03.
 
 1. The same probes on a second corpus (Visual Genome region descriptions; a LAION subset). Do they show the bound is a property of
    caption data and not of COCO?
