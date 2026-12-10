@@ -34,7 +34,11 @@ ap.add_argument('--model', default='vqc', choices=['vqc', 'tn'])   # tn: classic
 ap.add_argument('--readout', default='ps', choices=['ps', 're', 'local'])   # ps: log|<t|i>| (post-selected Born overlap); re: Re<t^|i> (linear, unit caption); local: reduced-state observables (as slot_svo.py)
 ap.add_argument('--vinit', type=float, default=0.01)   # adjective / relation angle init scale (0.01 = near identity = lazy; ~1 leaves the lazy regime)
 ap.add_argument('--d', type=int, default=512); ap.add_argument('--rank', type=int, default=128); ap.add_argument('--tn_born', action='store_true')   # tn_born: score log|cos|
+ap.add_argument('--relwire', type=int, default=0)   # >0: relation = its own QV-qubit state (O(1) init) between the noun slots, then a shared coupling W; local readout + relation-slot observable
+ap.add_argument('--rcoup', type=int, default=0); ap.add_argument('--rcinit', type=float, default=0.3)   # relwire: + per-relation coupling circuit (layers, init scale) after W
+ap.add_argument('--wl', type=int, default=2); ap.add_argument('--winit', type=float, default=0.3)   # relwire: W layers, init scale
 args = ap.parse_args()
+assert not args.relwire or (args.readout == 'local' and args.param == 'circuit'), 'relwire needs --readout local --param circuit'
 torch.manual_seed(args.seed); np.random.seed(args.seed)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'; CD = torch.complex64
 
@@ -80,9 +84,9 @@ print('rows', d.split.value_counts().to_dict(), 'train vocab nouns/adjs/rels', n
 tr, val, test = d[d.split == 'train'], d[d.split == 'val'], d[d.split == 'test']
 
 # ---------------- model: qubit circuits
-NQ = args.nq; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4
+NQ = args.nq; DIM = 2 ** NQ; NP_ENT = 5 if args.ent == 'crzxx' else 4; DV = 2 ** args.relwire
 def bits(n): s = torch.arange(2 ** n); return torch.stack([(s >> (n - 1 - q)) & 1 for q in range(n)], 1).float()
-BITS = {n: bits(n).to(dev) for n in range(1, 2 * NQ + 4)}
+BITS = {n: bits(n).to(dev) for n in range(1, 2 * NQ + 4 + args.relwire)}
 def u3(t):                                                   # t [..., 3] -> [..., 2, 2]
     th, ph, la = t[..., 0], t[..., 1], t[..., 2]
     c, s_ = torch.cos(th / 2).to(CD), torch.sin(th / 2).to(CD)
@@ -123,12 +127,14 @@ class SlotVQC(nn.Module):
         if args.param == 'circuit':
             s.noun = nn.Parameter(torch.randn(len(nouns), args.L, NQ, NP_ENT))
             s.adj = nn.Parameter(torch.randn(len(adjs), args.L, NQ + args.anc, NP_ENT) * args.vinit)
-            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ + args.anc, NP_ENT) * args.vinit)
+            s.rel = nn.Parameter(torch.randn(len(rels), args.Lrel, 2 * NQ + args.anc, NP_ENT) * args.vinit) if not args.relwire else nn.Parameter(torch.randn(len(rels), args.Lrel, args.relwire, NP_ENT))
+            if args.relwire: s.wc = nn.Parameter(torch.randn(1, args.wl, 2 * NQ + args.relwire, NP_ENT) * args.winit)
+            if args.relwire and args.rcoup: s.rc = nn.Parameter(torch.randn(len(rels), args.rcoup, 2 * NQ + args.relwire, NP_ENT) * args.rcinit)
         else:
             s.noun = nn.Parameter(torch.randn(len(nouns), DIM, 2) / 2 ** 0.5)
             s.adj = nn.Parameter(torch.randn(len(adjs), DIM, DIM, 2) * 0.01)
             s.rel = nn.Parameter(torch.randn(len(rels), DIM * DIM, DIM * DIM, 2) * 0.01)
-        s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * {'product': DIM, 'product2': 2 * DIM}.get(args.image, DIM * DIM) * (2 if args.readout == 'local' else 1))
+        s.ln = nn.LayerNorm(T.shape[-1]); s.img = nn.Linear(T.shape[-1], 2 * ({'product': DIM, 'product2': 2 * DIM}.get(args.image, DIM * DIM) * (2 if args.readout == 'local' else 1) + DV * DV * (args.relwire > 0)))
     def unitary(s, prm, n):
         if args.param == 'circuit': return circuit(prm, n)
         A = torch.view_as_complex(prm.contiguous()); A = (A + A.conj().transpose(-1, -2)) / 2
@@ -146,7 +152,9 @@ class SlotVQC(nn.Module):
     def image_H(s, idx):
         v = torch.view_as_complex(s.img(s.ln(T[idx].to(dev))).reshape(len(idx), -1, 2).contiguous())
         if args.readout == 'local':                                 # [i, 2, DIM, DIM] Hermitian observables (subject / object wires), joint unit Frobenius
-            M = v.reshape(len(idx), 2, DIM, DIM); Hm = (0.5 * (M + M.conj().transpose(-1, -2))).reshape(len(idx), -1)
+            M = v[:, :2 * DIM * DIM].reshape(len(idx), 2, DIM, DIM); Hm = (0.5 * (M + M.conj().transpose(-1, -2))).reshape(len(idx), -1)
+            if args.relwire:                                        # + relation-register observable H_V, joint unit Frobenius over A, B, V
+                Mv = v[:, 2 * DIM * DIM:].reshape(len(idx), DV, DV); Hm = torch.cat([Hm, (0.5 * (Mv + Mv.conj().transpose(-1, -2))).reshape(len(idx), -1)], -1)
             return Hm / Hm.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12)
         if args.image == 'product': v = torch.einsum('ia,ib->iab', v, v).reshape(len(idx), -1)
         if args.image == 'product2': v = torch.einsum('ia,ib->iab', v[:, :DIM], v[:, DIM:]).reshape(len(idx), -1)
@@ -162,7 +170,7 @@ class SlotVQC(nn.Module):
                 a = torch.tensor([caps[k][1][j][0] for k in ai], device=dev); n = torch.tensor([caps[k][1][j][1] for k in ai], device=dev)
                 return s.apply(s.adj[a], NQ, s.nstate(n))
             if args.readout == 'local':                             # order-free pair: tr((rho_1 + rho_2)(H_A + H_B))/2, rho_j = unit NP_j state
-                P0, P1 = F.normalize(NP(0), dim=-1), F.normalize(NP(1), dim=-1); Hl = h.reshape(-1, 2, DIM, DIM).sum(1)
+                P0, P1 = F.normalize(NP(0), dim=-1), F.normalize(NP(1), dim=-1); Hl = h[:, :2 * DIM * DIM].reshape(-1, 2, DIM, DIM).sum(1)
                 rho = torch.einsum('ca,cb->cab', P0, P0.conj()) + torch.einsum('ca,cb->cab', P1, P1.conj())
                 out[ai] = 0.5 * torch.einsum('cab,iba->ci', rho, Hl).real
             else:
@@ -173,6 +181,15 @@ class SlotVQC(nn.Module):
         if ri:
             x = torch.tensor([caps[k][1][0] for k in ri], device=dev); r = torch.tensor([caps[k][1][1] for k in ri], device=dev)
             y = torch.tensor([caps[k][1][2] for k in ri], device=dev)
+            if args.relwire:                                        # |x> (x) |r> (x) |y>, shared W, then per-relation C_r (if --rcoup)
+                n_ = 2 * NQ + args.relwire
+                t = torch.einsum('ca,cv,cb->cavb', s.nstate(x), circuit(s.rel[r], args.relwire)[:, :, 0], s.nstate(y)).reshape(len(ri), -1)
+                t = circuit_apply(s.wc.expand(len(ri), *s.wc.shape[1:]), n_, t)
+                if args.rcoup: t = circuit_apply(s.rc[r], n_, t)
+                tt = F.normalize(t, dim=-1).reshape(len(ri), DIM, DV, DIM); Hl = h[:, :2 * DIM * DIM].reshape(-1, 2, DIM, DIM); Hv = h[:, 2 * DIM * DIM:].reshape(-1, DV, DV)
+                rA = torch.einsum('cavb,cdvb->cad', tt, tt.conj()); rB = torch.einsum('cavb,cave->cbe', tt, tt.conj()); rV = torch.einsum('cavb,cawb->cvw', tt, tt.conj())
+                out[ri] = (torch.einsum('cad,ida->ci', rA, Hl[:, 0]) + torch.einsum('cad,ida->ci', rB, Hl[:, 1]) + torch.einsum('cvw,iwv->ci', rV, Hv)).real
+                return out
             xy = torch.einsum('ca,cb->cab', s.nstate(x), s.nstate(y)).reshape(len(ri), -1)
             t = s.apply(s.rel[r], 2 * NQ, xy)
             if args.readout == 'local':                             # tr(rho_A H_A) + tr(rho_B H_B), reduced states of the unit caption
