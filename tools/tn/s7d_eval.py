@@ -52,6 +52,17 @@ def recall(L):
     return ((10 - g) / (t + 1)).clamp(0, 1).cpu().numpy()
 sim0, S0 = full_scores(); L0 = sim0 + S0; r0 = recall(L0)
 res['clean'] = {'t2i_R10_full': float(r0.mean()), 't2i_R10_pooled': float(recall(sim0).mean()), 't2i_R10_struct_only': float(recall(S0).mean())}
+def rsum(L):   # step 10: tie-neutral R@1/5/10 both directions (i2t: best of the image's captions) -> dict + rsum (x100)
+    io = torch.from_numpy(img_of).to(L.device); out = {}
+    pos = L.gather(1, io.view(-1, 1)); neg = torch.ones_like(L, dtype=torch.bool); neg[torch.arange(len(L)), io] = False
+    g = ((L > pos) & neg).sum(1).double(); t = ((L == pos) & neg).sum(1).double()
+    for k in (1, 5, 10): out[f't2iR{k}'] = float(((k - g) / (t + 1)).clamp(0, 1).mean())
+    LT = L.T; ispos = torch.zeros_like(LT, dtype=torch.bool); ispos[io, torch.arange(len(L))] = True
+    best = LT.masked_fill(~ispos, float('-inf')).amax(1, keepdim=True)
+    g = ((LT > best) & ~ispos).sum(1).double(); t = ((LT == best) & ~ispos).sum(1).double()
+    for k in (1, 5, 10): out[f'i2tR{k}'] = float(((k - g) / (t + 1)).clamp(0, 1).mean())
+    out['rsum'] = 100 * sum(out[k] for k in list(out)); return out
+res['clean']['rsum_pooled'] = rsum(sim0); res['clean']['rsum_full'] = rsum(L0)
 print('clean', res['clean'], flush=True)
 idx = torch.arange(len(caps), device=DEV); io_t = torch.from_numpy(img_of).to(DEV)
 has_rel = np.array([len(m.rel[r]) > 0 for r in rows])
