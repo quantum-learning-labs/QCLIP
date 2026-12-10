@@ -38,7 +38,8 @@ def classical_loss(config):
     if config.get('loss', 'infonce') == 'siglip':   # pairwise sigmoid loss
         return SigLIP(t_init=config.get('siglip_t', 10.0), b_init=config.get('siglip_b', -10.0), neg_weight=w)
     return InfoNCE(temperature=config.get('temperature', 0.07), label_smoothing=config.get('label_smoothing', 0.0),
-                   learn_temperature=bool(config.get('learn_temperature', False)), neg_weight=w)
+                   learn_temperature=bool(config.get('learn_temperature', False)), neg_weight=w,
+                   sim_aux=float(config.get('sim_aux', 0.0)))
 
 def build_experiment(config, device):
     model_type = config['model_type']

@@ -238,9 +238,10 @@ class BaseInfoNCELoss(nn.Module):
 
 class InfoNCE(nn.Module):
     def __init__(self, temperature: float = 0.07, label_smoothing: float = 0.0, learn_temperature: bool = False,
-                 neg_weight: float = 1.0):
+                 neg_weight: float = 1.0, sim_aux: float = 0.0):
         super().__init__()
         self.temperature = temperature
+        self.sim_aux = float(sim_aux)   # step 10: + sim_aux * in-batch InfoNCE on the cosine alone (when a structural readout adds extra_logits)
         self.neg_weight = float(neg_weight)   # step 5d: hard negatives count as w copies in the i->t softmax (log w on their logits)
         self.label_smoothing = label_smoothing
         self.cross_entropy = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
@@ -277,8 +278,11 @@ class InfoNCE(nn.Module):
                 sim_neg = sim_neg + math.log(self.neg_weight)
             logits_i2t = torch.cat([logits_i2t, sim_neg], dim=1)
         loss_i2t = self.cross_entropy(logits_i2t, labels)
-        
-        return 0.5 * (loss_t2i + loss_i2t)
+        loss = 0.5 * (loss_t2i + loss_i2t)
+        if self.sim_aux and extra_logits is not None:   # step 10: the cosine channel must rank on its own (channel decoupling)
+            ls = self._div(sim)
+            loss = loss + self.sim_aux * 0.5 * (self.cross_entropy(ls, labels) + self.cross_entropy(ls.T, labels))
+        return loss
 
     def describe(self) -> None:
         print(f"{self.__class__.__name__} temperature: {self.temperature} | label_smoothing: {self.label_smoothing}")
