@@ -462,11 +462,14 @@ class ContrastiveTrainer:
             if st is not None:   # step 7D: structural readout logits for the batch (and the swapped captions)
                 swap_kw['extra_logits'] = st.logits(texts, images)
                 S_pos = st._S.diagonal() if getattr(st, 'pos_ml', 0) else None   # step 9: positive-only ML of p(l | r)
+                geo_l = st._geo_loss if getattr(st, 'geo', None) is not None else None   # step 11: GeoHead positive-only term
                 if 'neg_text_emb' in swap_kw: swap_kw['extra_neg_logits'] = st.logits(batch['swap_caption'], images)
             if neg_emb is not None or swap_kw:
                 loss = self.loss_fn(text_emb, image_emb, neg_emb, **swap_kw)
             else:
                 loss = self.loss_fn(text_emb, image_emb)
+            if st is not None and getattr(st, 'geo', None) is not None and geo_l is not None:
+                loss = loss + st.geo.ml * geo_l
             if lit:   # step 8A: + literal pseudo-likelihood
                 loss = loss + st.weight * st.literal_loss(texts, images)[0]
             if getattr(self, 'teacher', None) is not None:

@@ -26,9 +26,40 @@ import numpy as np, torch, torch.nn as nn
 from modules.models.fusion.caption_graph import REGISTRY, MODS, caption_graph
 
 
-class StructReadout(nn.Module):
-    def __init__(self, word_dim, obj_dim, n_pred, rel_dim=32, relations=True, gamma=0.1, form='v2', tie=False, adjectives=False, pos_ml=0.0):
+def box_geom(a, b):
+    """[*, 4] boxes (x0, y0, x1, y1) -> [*, 9] translation/scale-invariant geometry of b relative to a (as s11/s12 probes)."""
+    wa, ha = (a[:, 2] - a[:, 0]).clamp(min=1), (a[:, 3] - a[:, 1]).clamp(min=1); wb, hb = (b[:, 2] - b[:, 0]).clamp(min=1), (b[:, 3] - b[:, 1]).clamp(min=1)
+    dx = ((b[:, 0] + b[:, 2]) - (a[:, 0] + a[:, 2])) / 2; dy = ((b[:, 1] + b[:, 3]) - (a[:, 1] + a[:, 3])) / 2
+    ix = ((torch.min(a[:, 2], b[:, 2]) - torch.max(a[:, 0], b[:, 0])).clamp(min=0) * (torch.min(a[:, 3], b[:, 3]) - torch.max(a[:, 1], b[:, 1])).clamp(min=0))
+    iou = ix / (wa * ha + wb * hb - ix)
+    return torch.stack([dx / wa, dy / ha, dx / wb, dy / hb, torch.log(wb / wa), torch.log(hb / ha), iou, ix / (wa * ha), ix / (wb * hb)], 1).clamp(-10, 10)
+
+
+class GeoHead(nn.Module):
+    """Step 11: noun-blind relation head. A relation word r has a distribution alpha_r = softmax(V_g w_r) over K latent geometric
+    relation types; an ordered object pair (a, b) of an image has beta_ab = softmax(MLP(box_geom(box_a, box_b))) over the same
+    types, from the two boxes only (no classes, no crops). psi(r, a, b) = alpha_r . beta_ab / alpha_r . mean_pairs(beta): the mean
+    of psi over the image's ordered pairs a != b is exactly 1 (no size bias); pairs with the empty object or a == b have psi = 1.
+    Channel score G(c, I) = mean over the caption's triples (s, r, o) of log sum_{a, b} pi_s(a) pi_o(b) psi(r, a, b), pi = the
+    noun alignment of the structural readout (softmax of its noun unaries over the top-k objects + the empty object).
+    Logit: + gamma_g * G. Own term (ml weight): -mean log Psi over the batch's positive (caption, image) triples with pi and the word
+    vectors detached, i.e. a positive-only likelihood whose gradient reaches only the head (V_g, MLP): within the paired image the
+    aligned pair's geometry must explain the relation word better than the image's other ordered pairs (incl. the reversed one)."""
+
+    def __init__(self, word_dim, K=16, hidden=64, topk=3, gamma=0.1, ml=1.0):
         super().__init__()
+        self.K, self.topk, self.ml = int(K), int(topk), float(ml)
+        self.Vg = nn.Linear(word_dim, self.K)
+        self.mlp = nn.Sequential(nn.Linear(9, hidden), nn.GELU(), nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, self.K))
+        self.gamma = nn.Parameter(torch.tensor(float(gamma)))
+        self.register_buffer('box', torch.zeros(0, 4), persistent=False)   # [n_objects, 4], set by the factory from the graph file
+
+
+class StructReadout(nn.Module):
+    def __init__(self, word_dim, obj_dim, n_pred, rel_dim=32, relations=True, gamma=0.1, form='v2', tie=False, adjectives=False, pos_ml=0.0, geo=None):
+        super().__init__()
+        # step 11: noun-blind geometric relation head (GeoHead; its own score channel G and positive-only term)
+        self._G, self._geo_loss = None, None
         # step 9: positive-only maximum likelihood of p(l | r). On a positive pair, d S / d theta_rel = E_posterior[d log psi] =
         # E_posterior[d log p(l | r)] (pi fixed), so pos_ml * (-mean diag S) with its gradient restricted to the relation
         # parameters is the posterior-weighted (EM-style) likelihood of the image predicate label given the caption relation word.
@@ -49,6 +80,7 @@ class StructReadout(nn.Module):
         self.gamma = nn.Parameter(torch.tensor(float(gamma)))
         self.text = None; self.image = None   # set by the factory (references, not submodules)
         self.override = {}   # graph row -> (object rows, relations): per-error / graph-choice tools (corrupted graphs)
+        self.geo = GeoHead(word_dim, **geo) if geo else None
 
     def set_prior(self, obj_start, rels, rows):
         """pi over ordered object pairs (j != j') of graph rows `rows`: label 0 = no edge, p + 1 = predicate p."""
@@ -173,6 +205,8 @@ class StructReadout(nn.Module):
         Wn = self._word_vecs(words)   # [N, word_dim]
         logphi = torch.einsum('nd,imd->nim', self.U(Wn), Opad) / math.sqrt(self.D)   # [N, Bi, M]
         logb = torch.cat([self.nu.expand(N, Bi, 1), logphi], dim=2).masked_fill(~mask.unsqueeze(0), float('-inf'))
+        if self.geo is not None and not cav:
+            self._G, self._geo_loss = self._geo(graphs, cap_off, ncap, logphi, mask, nobj, obj_rows, Bc, Bi, rel_on)
         if Wpad is None:
             logb = logb - torch.log(torch.tensor(nobj, device=dev, dtype=logb.dtype) + 1).view(1, Bi, 1)   # uniform expectation
         else:   # expectation under a ~ (empty: 1, object j: v_j) / (1 + sum_j v_j)
@@ -283,7 +317,66 @@ class StructReadout(nn.Module):
 
     def logits(self, captions, img_vecs):
         S = self.score_matrix(captions, img_vecs); self._S = S
+        if self.geo is not None:
+            return self.gamma * S + self.geo.gamma * self._G
         return self.gamma * S
+
+    def _geo(self, graphs, cap_off, ncap, logphi, mask, nobj, obj_rows, Bc, Bi, rel_on):
+        """GeoHead channel G [Bc, Bi] and (training, square batch) its positive-only loss. See GeoHead."""
+        gh = self.geo; dev = logphi.device
+        trip = [(cap_off[c] + s_, cap_off[c] + o_, r_, c) for c, g in enumerate(graphs) if g is not None for s_, r_, o_ in g[1] if s_ != o_]
+        G = torch.zeros(Bc, Bi, device=dev)
+        n_pair = np.array(nobj) * (np.array(nobj) - 1)
+        if not trip or not rel_on or n_pair.sum() == 0 or logphi.shape[2] == 0:
+            return G, None
+        M = logphi.shape[2]
+        # ordered pairs a != b of every image (flat), their geometry types beta and the per-image mean
+        n = np.array(nobj); offs = np.concatenate([[0], np.cumsum(n)[:-1]])
+        pi = np.repeat(np.arange(Bi), n * n); within = np.concatenate([np.arange(k * k) for k in n]) if n.sum() else np.zeros(0, int)
+        a = within // np.maximum(n[pi], 1); b = within % np.maximum(n[pi], 1); keep = a != b
+        pi, a, b = pi[keep], a[keep], b[keep]
+        ga = obj_rows[torch.from_numpy(offs[pi] + a).to(dev)]; gb = obj_rows[torch.from_numpy(offs[pi] + b).to(dev)]
+        beta = torch.softmax(gh.mlp(box_geom(gh.box.index_select(0, ga), gh.box.index_select(0, gb))), -1)   # [P, K]
+        pit = torch.from_numpy(pi).to(dev)
+        bbar = torch.zeros(Bi, gh.K, device=dev).index_add(0, pit, beta) / torch.from_numpy(np.maximum(n_pair, 1)).to(dev, beta.dtype).unsqueeze(1)
+        bbar = torch.where(torch.from_numpy(n_pair > 0).to(dev).unsqueeze(1), bbar, torch.full_like(bbar, 1.0 / gh.K))
+        PI = torch.full((Bi, M, M), -1, dtype=torch.long, device=dev)
+        PI[pit, torch.from_numpy(a).to(dev), torch.from_numpy(b).to(dev)] = torch.arange(len(pi), device=dev)
+        # noun alignment over the top-k objects + the empty object
+        k = min(gh.topk, M)
+        lp = logphi.masked_fill(~mask[:, 1:].unsqueeze(0), float('-inf'))
+        val, idx = lp.topk(k, dim=2)   # [N, Bi, k]
+        lpi = torch.cat([self.nu.expand(val.shape[0], Bi, 1), val], 2)
+        ts = torch.tensor([t[0] for t in trip], device=dev); to = torch.tensor([t[1] for t in trip], device=dev)
+        tc = torch.tensor([t[3] for t in trip], device=dev)
+        Wr = self._word_vecs([t[2] for t in trip])
+
+        def logpsi(ts, to, Wr, lpi, idx, cols=None, detach=False):
+            # cols None: all images [T, Bi]; else the paired image of each triple [T, 1]
+            if cols is None:
+                ls, lo, is_, io = lpi[ts], lpi[to], idx[ts], idx[to]; ii = torch.arange(Bi, device=dev).view(1, Bi, 1, 1)
+            else:
+                ls = lpi[ts].gather(1, cols.view(-1, 1, 1).expand(-1, 1, lpi.shape[2])); lo = lpi[to].gather(1, cols.view(-1, 1, 1).expand(-1, 1, lpi.shape[2]))
+                is_ = idx[ts].gather(1, cols.view(-1, 1, 1).expand(-1, 1, k)); io = idx[to].gather(1, cols.view(-1, 1, 1).expand(-1, 1, k))
+                ii = cols.view(-1, 1, 1, 1)
+            if detach: ls, lo, Wr = ls.detach(), lo.detach(), Wr.detach()
+            ps, po = torch.softmax(ls, 2), torch.softmax(lo, 2)   # [T, B, k+1]
+            al = torch.softmax(gh.Vg(Wr), -1)   # [T, K]
+            pair = PI[ii, is_.unsqueeze(3), io.unsqueeze(2)]   # [T, B, k, k]
+            valid = pair >= 0
+            num = torch.einsum('tbxyk,tk->tbxy', beta[pair.clamp_min(0)], al)
+            den = (bbar[ii.view(ii.shape[0], ii.shape[1])] * al.unsqueeze(1)).sum(-1)   # [T, B]
+            psi = torch.where(valid, num / den.clamp_min(1e-12).unsqueeze(2).unsqueeze(3), torch.ones_like(num))
+            Q = torch.ones(psi.shape[0], psi.shape[1], k + 1, k + 1, device=dev, dtype=psi.dtype); Q[:, :, 1:, 1:] = psi
+            return torch.log(torch.einsum('tbx,tbxy,tby->tb', ps, Q, po).clamp_min(1e-30))
+
+        lps = logpsi(ts, to, Wr, lpi, idx)   # [T, Bi]
+        cnt = torch.zeros(Bc, device=dev).index_add(0, tc, torch.ones(len(trip), device=dev)).clamp_min(1)
+        G = G.index_add(0, tc, lps) / cnt.unsqueeze(1)
+        loss = None
+        if self.training and gh.ml and Bc == Bi:
+            loss = -logpsi(ts, to, Wr, lpi, idx, cols=tc, detach=True).mean()
+        return G, loss
 
     def rel_params(self):
         ps = [self.V.weight] + ([self.Wt.weight] if self.tie else [self.q]) + ([self.q_none] if self.form == 'pmi' else [])
