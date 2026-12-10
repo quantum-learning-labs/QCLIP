@@ -55,6 +55,7 @@ ap.add_argument('--ema', type=float, default=0.0)   # >0: exponential moving ave
 ap.add_argument('--noun_ansatz', default='hea', choices=['hea', 'msp'])   # msp: exact minimal noun state, 2D-1 angles (Mottonen RY tree + phases), no redundant directions
 ap.add_argument('--noun_alloc', default=''); ap.add_argument('--verb_alloc', default='')   # 'beta:Lmin': word w gets ceil(L * (N_w/N_max)^beta) layers (>= Lmin), N_w = train occurrences
 ap.add_argument('--verbwire', type=int, default=0)   # >0: verb = its own QV-qubit state (O(1) init) between the noun slots; one verb-independent coupling circuit W
+ap.add_argument('--vcoup', type=int, default=0); ap.add_argument('--vcinit', type=float, default=0.1)   # verbwire: + per-verb coupling circuit (layers, init scale) after W
 ap.add_argument('--wl', type=int, default=2); ap.add_argument('--winit', type=float, default=0.3)   # W layers and init scale (verbwire)
 ap.add_argument('--vinit_ent', type=float, default=-1.0)   # >= 0: init scale of the verb's entangling angles (CRZ, XX), --vinit then sets only the U3 angles
 ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr', type=float, default=0.0); ap.add_argument('--noun_lr', type=float, default=0.0)   # verb angle init scale (0.01 = near identity, lazy) / separate verb LR (0 = --lr)
@@ -170,6 +171,7 @@ class SlotSVO(nn.Module):
         s.noun = nn.Parameter(torch.randn(len(nouns), 2 * DIM - 1) if args.noun_ansatz == 'msp' else torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
         s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * args.vinit) if not args.verbwire else nn.Parameter(torch.randn(len(verbs), args.Lverb, args.verbwire, NP_ENT))
         if args.verbwire: s.wc = nn.Parameter(torch.randn(1, args.wl, 2 * NQ + args.verbwire, NP_ENT) * args.winit)
+        if args.verbwire and args.vcoup: s.vc = nn.Parameter(torch.randn(len(verbs), args.vcoup, 2 * NQ + args.verbwire, NP_ENT) * args.vcinit)
         if args.vinit_ent >= 0:
             with torch.no_grad(): s.verb[..., 3:] *= args.vinit_ent / args.vinit
         lay = lambda Lw, Lmax: (torch.arange(Lmax)[None] < Lw[:, None]).float()[:, :, None, None]
@@ -199,7 +201,9 @@ class SlotSVO(nn.Module):
         Ps, Pv, Po = s.ovr if s.ovr is not None else s.gather(caps)
         if args.verbwire:                                       # |s> (x) |v> (x) |o>, then the shared coupling W (verb-independent)
             xyz = torch.einsum('ca,cv,cb->cavb', s.roled(s.nstate(Ps), 0), circuit(Pv, args.verbwire)[:, :, 0], s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)
-            return circuit_apply(s.wc.expand(len(caps), *s.wc.shape[1:]), 2 * NQ + args.verbwire, xyz)
+            out = circuit_apply(s.wc.expand(len(caps), *s.wc.shape[1:]), 2 * NQ + args.verbwire, xyz)
+            if args.vcoup: out = circuit_apply(s.vc[torch.tensor([c[1] for c in caps], device=dev)], 2 * NQ + args.verbwire, out)   # verb-indexed coupling (small angle)
+            return out
         xy = torch.einsum('ca,cb->cab', s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)).reshape(len(caps), -1)
         if args.anc:                                                # xy (x) |0..0>_anc, verb on 6+anc qubits, keep the anc = 0 branch
             xy = F.pad(xy[:, :, None], (0, 2 ** args.anc - 1)).reshape(len(caps), -1)
