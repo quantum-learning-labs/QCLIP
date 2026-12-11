@@ -120,7 +120,7 @@ def _graph_plan(args):
 class ImageGraphTN(nn.Module):
     def __init__(self, embedding_dim, graph_path='data/psg/graphs.pt', crops_path='data/psg/crops_b32.pt', graph_dim=32,
                  apex_dim=128, relations=True, use_global=True, scale_free=True, rows=None, max_tw=None,
-                 graph_negatives=0, n_pred=None):
+                 graph_negatives=0, n_pred=None, scramble_dir=None):
         # rows: compile only these graph rows (checks); None = all
         super().__init__()
         G = torch.load(graph_path)
@@ -141,6 +141,11 @@ class ImageGraphTN(nn.Module):
         # max_tw (vision.max_tw): relations dropped until each object graph has treewidth <= max_tw (memory: intermediates
         # grow as D^(tw+1) x A); counts kept in self.capped
         rel = G['rel']
+        if scramble_dir is not None:   # step 13.2 (vision.scramble_dir: seed): each edge (s, o, p) -> (o, s, p) w.p. 1/2, fixed per
+            # run: edge direction carries no information (train and test graphs alike); objects, classes, boxes, predicates unchanged
+            import random; rng = random.Random(int(scramble_dir))
+            rel = [[(o, s, q) if rng.random() < 0.5 else (s, o, q) for s, o, q in rr] for rr in rel]; G['rel'] = rel
+            print(f'ImageGraphTN: scramble_dir seed {scramble_dir}')
         if max_tw is not None and relations:
             rel = [cap_treewidth(start[r + 1] - start[r], G['rel'][r], max_tw) if int(G['tw'][r]) > max_tw else G['rel'][r] for r in range(len(start) - 1)]
         self.capped = {'graphs': sum(len(a) != len(b) for a, b in zip(rel, G['rel'])), 'relations_dropped': sum(len(b) - len(a) for a, b in zip(rel, G['rel'])),
