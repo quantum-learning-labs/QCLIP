@@ -76,6 +76,47 @@ def caption_mods(diagram):
     return out
 
 
+
+# step 14 (diagnosis #4; vision.caption_clean: list of 'of' | 'pron' | 'with'; default off = graphs unchanged): rewrite the triples of
+# caption_graph; the noun list (and so MODS indices, alignment, normalisation) is unchanged.
+#  of:   (a, 'of', b) with a a measure / collective / part / framing noun ("a group of people", "the top of a cake") -> dropped, and every
+#        other triple endpoint a -> b (self-loops dropped)
+#  pron: triples with a pronoun argument dropped;  with: 'with' triples dropped (mostly possession / attribute, not a scene relation)
+OF_HEADS = {'group', 'groups', 'bunch', 'bunches', 'couple', 'pair', 'pairs', 'lot', 'lots', 'number', 'herd', 'flock', 'crowd', 'team',
+            'row', 'rows', 'line', 'lines', 'stack', 'stacks', 'pile', 'piles', 'set', 'variety', 'assortment', 'collection', 'kind', 'type',
+            'slice', 'slices', 'piece', 'pieces', 'side', 'top', 'front', 'back', 'middle', 'edge', 'end', 'corner', 'view', 'close', 'picture',
+            'photo', 'photograph', 'image', 'shot', 'display', 'array', 'handful', 'bit', 'part', 'half', 'herds', 'flocks', 'fleet', 'cluster'}
+PRON = {'it', 'they', 'them', 'he', 'she', 'him', 'her', 'itself', 'himself', 'herself', 'themselves', 'something', 'someone', 'one',
+        'this', 'that', 'these', 'those', 'each', 'other', 'others'}
+CLEAN, CLEAN_STATS = set(), {}
+
+def clean_graph(g, opts):
+    nouns, tr = g
+    w = [x.lower() for _, x in nouns]
+    tr = list(tr)
+    if 'of' in opts:
+        redir = {a: b for a, r, b in tr if r.lower() == 'of' and w[a] in OF_HEADS}
+        if redir:
+            CLEAN_STATS['of_collapsed'] = CLEAN_STATS.get('of_collapsed', 0) + len(redir)
+            def f(a):
+                seen = set()
+                while a in redir and a not in seen: seen.add(a); a = redir[a]
+                return a
+            tr = [(f(a), r, f(b)) for a, r, b in tr if not (r.lower() == 'of' and a in redir)]
+            tr = [(a, r, b) for a, r, b in tr if a != b]
+    if 'pron' in opts:
+        n0 = len(tr); tr = [(a, r, b) for a, r, b in tr if w[a] not in PRON and w[b] not in PRON]
+        CLEAN_STATS['pron_dropped'] = CLEAN_STATS.get('pron_dropped', 0) + n0 - len(tr)
+    if 'with' in opts:
+        n0 = len(tr); tr = [(a, r, b) for a, r, b in tr if r.lower() != 'with']
+        CLEAN_STATS['with_dropped'] = CLEAN_STATS.get('with_dropped', 0) + n0 - len(tr)
+    CLEAN_STATS['triples_before'] = CLEAN_STATS.get('triples_before', 0) + len(g[1]); CLEAN_STATS['triples_after'] = CLEAN_STATS.get('triples_after', 0) + len(tr)
+    return nouns, tr
+
+def _graph(d):
+    g = caption_graph(d)
+    return clean_graph(g, CLEAN) if CLEAN else g
+
 # registry: id(compiled symbols list of one caption) -> caption graph; filled by DataEngine.compile_text (vision.struct_readout)
 REGISTRY = {}
 MODS = {}   # step 8: id(symbols) -> caption_mods
@@ -91,7 +132,7 @@ def register_frame(df):
         for syms, diag in zip(df[col], df[dcol]):
             if isinstance(syms, float) or syms is None: continue
             if syms and isinstance(syms[0], list):   # nested: several captions per row
-                for s_, d_ in zip(syms, diag): REGISTRY[id(s_)] = caption_graph(d_); MODS[id(s_)] = caption_mods(d_); WORDS[id(s_)] = [w.lower() for w, _, _ in d_]; n += 1
+                for s_, d_ in zip(syms, diag): REGISTRY[id(s_)] = _graph(d_); MODS[id(s_)] = caption_mods(d_); WORDS[id(s_)] = [w.lower() for w, _, _ in d_]; n += 1
             else:
-                REGISTRY[id(syms)] = caption_graph(diag); MODS[id(syms)] = caption_mods(diag); WORDS[id(syms)] = [w.lower() for w, _, _ in diag]; n += 1
+                REGISTRY[id(syms)] = _graph(diag); MODS[id(syms)] = caption_mods(diag); WORDS[id(syms)] = [w.lower() for w, _, _ in diag]; n += 1
     return n

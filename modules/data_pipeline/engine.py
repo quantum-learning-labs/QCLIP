@@ -53,8 +53,10 @@ class DataEngine:
     def _register(self, df):
         # step 7D (vision.struct_readout): caption relation graph of every compiled caption, keyed by its symbols object
         if self.config.get('vision', {}).get('struct_readout'):
+            from modules.models.fusion import caption_graph as cg
             from modules.models.fusion.caption_graph import register_frame
-            print(f"caption graphs registered: {register_frame(df)}")
+            cg.CLEAN = set(self.config['vision'].get('caption_clean') or ())   # step 14: triple cleanup (default off)
+            print(f"caption graphs registered: {register_frame(df)}" + (f" clean {sorted(cg.CLEAN)} {cg.CLEAN_STATS}" if cg.CLEAN else ""))
         return df
 
     def text_init(self, text_model, compiled_data):
