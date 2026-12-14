@@ -101,7 +101,7 @@ def build_experiment(config, device):
                                      relations=sr.get('relations', True), gamma=sr.get('gamma', 0.1),
                                      form=sr.get('form', 'v2'), tie=sr.get('tie', False), adjectives=sr.get('adjectives', False), pos_ml=sr.get('pos_ml', 0.0), geo=sr.get('geo'), **extra).to(device)
             if image_model.struct.geo is not None:   # step 11: object boxes for the noun-blind geometric relation head
-                assert method == 'graph', 'geo head: PSG graphs (graph_tn) only'
+                # boxes come from the graph file: PSG ground truth (graph) or REACT++ detections (graph_soft, U0-R)
                 image_model.struct.geo.box = torch.load(v.get('graph_path', 'data/psg/graphs.pt'))['obj_box'].float().to(device)
             image_model.struct.rel_off = bool(sr.get('rel_off', False))
             image_model.struct.set_prior(image_model.obj_start, image_model.rel,

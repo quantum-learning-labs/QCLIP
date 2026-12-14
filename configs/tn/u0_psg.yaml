@@ -1,0 +1,88 @@
+# U0-P (unified model, PSG ground-truth graphs): G1SP (tn_s7e_g1sp_s0c) + direct word path (step 9 hybrid, mix 1) + GeoHead (step 11).
+model_type: tn
+batch_size: 512
+lr: 0.001
+weight_decay: 0.0001
+warmup_epochs: 1
+epochs: 150
+patience: 100000
+min_delta: 0.0
+save_best: true
+temperature: 0.07
+embedding_dim: 512
+text:
+  n: 128
+  s: 128
+  p: 128
+  bond_dim: 8
+  max_order: 2
+  decouple: true
+  word_dim: 128
+  tn_engine: levelwise
+  init: norm
+  scale_free: true
+  head: no_bias
+  share_out: true
+  word_base: 0.3
+  centre: true
+  share_args: leg_dist
+  eval_chunk: 512
+  lift:
+  - R1
+  constraint:
+    init_orth: true
+  decomp: cp
+  cp_rank: 128
+  compose: hybrid
+  mix_fixed: 1.0
+vision:
+  method: graph
+  graph_path: data/psg/graphs.pt
+  crops_path: data/psg/crops_b32.pt
+  graph_dim: 32
+  apex_dim: 128
+  relations: true
+  global: true
+  scale_free: true
+  max_tw: 2
+  struct_readout:
+    relations: true
+    form: pmi
+    tie: true
+    geo:
+      K: 16
+      hidden: 64
+      topk: 3
+      gamma: 0.1
+      ml: 1.0
+dataset:
+  name: mscoco
+  class: modules.data_pipeline.datasets.CocoDataset
+  collate_fn: modules.data_pipeline.datasets.coco_collate_fn
+  eval_mapper: modules.models.fusion.engine.mscoco_mapper
+  train:
+    text_path: data/psg/splits/train_negs_psg.pkl
+    img_path: data/psg/img_graph.pt
+  val:
+    text_path: data/psg/splits/val_holdout_psg.pkl
+    img_path: data/psg/img_graph.pt
+    diagnostics:
+    - global_retrieval
+  test:
+    coco_psg:
+      class: modules.data_pipeline.datasets.CocoDataset
+      collate_fn: modules.data_pipeline.datasets.coco_collate_fn
+      text_path: data/psg/splits/validation_psg.pkl
+      img_path: data/psg/img_graph.pt
+      task: global_retrieval
+      eval_mapper: modules.models.fusion.engine.mscoco_mapper
+lr_schedule: plateau
+lr_patience: 100000
+select_metric: mrr_mean
+save_last: true
+save_state: true
+tn_stats: true
+checkpoint_every: 10
+ema: 0.999
+learn_temperature: true
+swap_negatives: true
