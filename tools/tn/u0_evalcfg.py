@@ -1,5 +1,6 @@
 """U0: eval configs for the PSG-trained (graph) and REACT++-trained (graph_soft) unified models on common test sets.
 usage: u0_evalcfg.py <run config.yaml> <mode> <out.yaml> [only=name,name]
+Writes out.yaml (test sets only changed: benchmark refuses a --config whose model keys differ) and prints the vision --set flags.
 modes  psg_gt      PSG test pool (coco_psg) + SugarCrepe PSG items on PSG ground-truth graphs (graph models only)
        psg_react   PSG test pool (2170 images, all in COCO val2017) on the REACT++ eval graphs (same graph file as suite_react)
        suite_react COCO5k, ARO, SVO, SugarCrepe, Winoground on REACT++ eval graphs (data/react/*_eval*), as B1 (tn_s7b_b1_s0)
@@ -7,7 +8,7 @@ graph (hard) models read REACT++ files with graph_negatives=1 so every predicate
 import sys, copy, yaml
 cfg, mode, out = sys.argv[1:4]
 only = sys.argv[4].split('=', 1)[1].split(',') if len(sys.argv) > 4 else None
-c = yaml.safe_load(open(cfg)); v = c['vision']; hard = v['method'] == 'graph'
+c = yaml.safe_load(open(cfg)); v = {}; hard = c['vision']['method'] == 'graph'   # v: vision overrides, passed as --set
 T = lambda text, img, task='global_retrieval', **kw: dict({'class': 'modules.data_pipeline.datasets.CocoDataset', 'collate_fn': 'modules.data_pipeline.datasets.coco_collate_fn',
                                                           'text_path': text, 'img_path': img, 'task': task, 'eval_mapper': 'modules.models.fusion.engine.mscoco_mapper'}, **kw)
 SC = {'class': 'modules.data_pipeline.datasets.SugarCrepePPDataset', 'collate_fn': 'modules.data_pipeline.datasets.sugarcrepe_collate_fn', 'task': 'evaluate_sugarcrepe_pp'}
@@ -25,8 +26,8 @@ elif mode == 'suite_react':
     test = copy.deepcopy(yaml.safe_load(open('configs/tn/u0_react.yaml'))['dataset']['test'])
 else:
     raise SystemExit(f'unknown mode {mode}')
-if hard and mode != 'psg_gt': v['graph_negatives'] = 1
+if hard and mode != 'psg_gt': v.update(graph_path='data/react/graphs_eval_tw1_hard.pt', graph_negatives=1)   # u0_react_hard.py
 if only: test = {k: test[k] for k in only}
 c['dataset']['test'] = test
 yaml.safe_dump(c, open(out, 'w'), sort_keys=False)
-print(f'{out}: {mode}, {v["method"]}, {v["graph_path"]}, tests {list(test)}')
+print(' '.join(f'--set vision.{k}={x}' for k, x in v.items()))

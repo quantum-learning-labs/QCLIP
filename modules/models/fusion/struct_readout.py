@@ -99,6 +99,9 @@ class StructReadout(nn.Module):
 
     def _pred_mods(self):
         # the image TN's relation modifiers m_p ('m:<p>' rows, dense-gradient bank) -> [n_pred, D]; zero rows for unseen predicates
+        if not hasattr(self.image, 'engine') or not any(k.startswith('m:') for k in self.image.engine.sym_loc):
+            Mh = self.image.m   # soft graphs (graph_tn_soft): relation modifiers are the [n_pred, D] parameter m (U0-R)
+            return Mh - Mh.mean(0, keepdim=True)
         eng = self.image.engine
         if not hasattr(self, '_mrows'):
             locs = [eng.sym_loc.get(f'm:{p}') for p in range(self.n_pred)]
