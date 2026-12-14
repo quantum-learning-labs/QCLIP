@@ -89,6 +89,7 @@ if __name__ == "__main__":
     ap.add_argument('--models', nargs='+', default=list(MODELS))
     ap.add_argument('--batch', type=int, default=128)
     ap.add_argument('--limit', type=int, default=None, help='first N rows of each test set (smoke test)')
+    ap.add_argument('--items', nargs='*', default=[], help='test sets whose per-row scores are saved (e.g. swap95)')
     ap.add_argument('-o', '--out', required=True, help='output directory: <model>_k<seed>.json')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -102,7 +103,7 @@ if __name__ == "__main__":
                 print(f"skip {path} (exists)"); continue
             config, _, _ = setup_exp('configs/vqc.yaml', overrides=[f'dataset={args.dataset}', f'dataset.split.seed={seed}'])
             engine = DataEngine(config, None, device)
-            results, t0 = {}, time.time()
+            results, items, t0 = {}, {}, time.time()
             for test_name, entry in config['dataset']['test'].items():
                 rows = engine.load_text(test_name)
                 if args.limit:
@@ -110,11 +111,15 @@ if __name__ == "__main__":
                 task = entry['task'] if entry['task'] == 'evaluate_image_choice' else \
                     ('evaluate_text_choice_aro' if args.dataset == 'aro' else 'evaluate_text_choice_svo')
                 pairs = pair_scores(scorer, images, rows.to_dict('records'), LAYOUT[task], args.batch, cache)
+                if test_name in args.items:   # per-row scores (row order = load_text) for error analyses
+                    _, a_, b_, c_ = LAYOUT[task]
+                    items[test_name] = [{a_: r[a_], b_: r[b_], c_: r[c_], 'pos': p, 'neg': n}
+                                        for r, (p, n) in zip(rows.to_dict('records'), pairs)]
                 for head in pairs[0][0]:
                     acc = accuracy([p[head] for p, _ in pairs], [n[head] for _, n in pairs])
                     results.update({f"{test_name}_{head}_{k}": v for k, v in acc.items()})
             record = engine.split_record()
             json.dump({'model': name, 'model_id': scorer.model_id, 'hf_revision': scorer.revision, 'dataset': args.dataset,
                        'split_seed': seed, 'split': record, 'limit': args.limit, 'git_commit': git_state(),
-                       'device': device, 'seconds': round(time.time() - t0, 1), 'results': results}, open(path, 'w'), indent=1)
+                       'device': device, 'seconds': round(time.time() - t0, 1), 'results': results, **({'items': items} if items else {})}, open(path, 'w'), indent=1, default=int)
             print(name, seed, {k: round(v, 4) for k, v in results.items() if k.endswith('tie_half')})

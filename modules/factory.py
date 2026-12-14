@@ -17,6 +17,7 @@ from modules.models.text.micro_clip import MicroCLIPModel
 from modules.models.vision.quantum_map import QuantumFeatureMap
 from modules.models.vision.clip import FrozenCLIP
 from modules.models.vision.image_model import TTNImageModel
+from modules.models.vision.mlp_head import MLPHead
 
 from modules.models.fusion.criteria import FS_InfoNCE, InfoNCE, UJ_InfoNCE, Pauli_InfoNCE, HS_InfoNCE
 from modules.models.fusion.run import CheckpointManager
@@ -57,6 +58,8 @@ def build_experiment(config, device):
         
         if config['vision']['method'] == 'amp':   # the CLIP vector itself (PCA to embedding_dim if < 512)
             image_model = FrozenCLIP(pca_dim=config['embedding_dim']).to(device)
+        elif config['vision']['method'] == 'mlp':   # the VQC's image MLP with a classical embedding_dim output (ablation)
+            image_model = MLPHead(in_dim=config.get('out_dim', 512), out_dim=config['embedding_dim']).to(device)
         else:
             image_model = TTNImageModel(embedding_dim=config['embedding_dim']).to(device)
 
@@ -130,13 +133,22 @@ def load_experiment(config, device, checkpoint=None):
 def build_optimizer(config, text_model, image_model):
     # VQC: Adam (circuit angles at qlr, classical image projector at clr), linear warm-up then cosine decay.
     # Classical models (tn, mlp): Adam on every parameter at lr, no schedule (as in notebooks/train_tn.ipynb)
-    if config['model_type'] != 'vqc':
+    # TN text + vision.method mlp (classical ablation of the VQC): the VQC recipe, text tensors at lr in place of qlr.
+    # text.freeze (VQC ablation): the text circuits stay at their random initialisation; only the image side trains.
+    vqc_recipe = config['model_type'] == 'vqc' or (config['model_type'] == 'tn' and config['vision']['method'] == 'mlp')
+    if not vqc_recipe:
         params = list(text_model.parameters()) + list(image_model.parameters())
         return torch.optim.Adam(params, lr=config['lr'], weight_decay=config.get('weight_decay', 0.0)), None
-    quantum_params = list(text_model.parameters()) + list(image_model.params)
+    text_params = list(text_model.parameters())
+    if config['text'].get('freeze', False):
+        for p in text_params:
+            p.requires_grad_(False)
+        print(f"text.freeze: {sum(p.numel() for p in text_params):,} text parameters frozen at their initialisation")
+        text_params = []
+    quantum_params = text_params + list(image_model.params)
     classical_params = list(image_model.projector.parameters()) if config['vision']['method'] == 'mlp' else []
     optimizer = torch.optim.Adam(
-        [{'params': quantum_params, 'lr': config['qlr']},
+        [{'params': quantum_params, 'lr': config['qlr'] if config['model_type'] == 'vqc' else config['lr']},
          {'params': classical_params, 'lr': config['clr']}],
         betas=(0.9, 0.999), eps=1e-08, weight_decay=config.get('weight_decay', 1e-4)
     )

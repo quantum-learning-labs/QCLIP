@@ -1,0 +1,40 @@
+# Ablation: configs/final/vqc_nodiscard.yaml with the text circuits frozen at their random initialisation (text.freeze);
+# only the image MLP and the 12 feature-map angles train.
+# hpsearch winner (2026-10-17): non-discard, 3 text layers, qlr 0.003. 10 seeds: val 0.882+-0.006, test std 0.874+-0.011 (trained with the
+# older FS loss: shifted arcsin similarity + text-text spread 0.1; neither changes accuracy: 3 seeds 0.877 vs 0.879, 10 seeds 0.828 vs 0.831)
+# Results quoted here used the legacy SVO split: reproduce them with --set dataset.split=legacy
+model_type: "vqc"
+mlflow_db: "mlf_dbs/svo-probes_final.db"
+batch_size: 256
+qlr: 0.003
+clr: 0.0001
+patience: 12    
+min_delta: 0.001
+epochs: 100
+embedding_qubits: 3
+out_dim: 512
+
+emulate:
+  set: "swap_full"
+  noise: false
+  optimization_level: 1 # 0, 1, 2, 3
+  resolution: 10000
+  num_runs: 10
+  backend: "statevector" # 'statevector', 'tensor_network', 'matrix_product_state', 'density_matrix'
+  measurement_method: 'destructive_swap' # 'compute_uncompute', 'destructive_swap', or 'classical_shadows'
+
+text:
+  n: 1
+  s: 1
+  p: 1
+  layers: 3
+  curry: true
+  spider: false
+  discard: false
+  freeze: true
+
+vision:
+  layers: 2
+  method: 'mlp' # 'amp' or 'pca' or 'mlp'
+
+dataset: "svo-probes" # configs/data/svo-probes.yaml; dataset.* keys can be changed with --set

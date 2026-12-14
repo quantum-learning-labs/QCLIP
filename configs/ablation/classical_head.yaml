@@ -1,0 +1,29 @@
+# Ablation of the quantum part of the October post-selected model (configs/final/vqc_nodiscard.yaml): the same image MLP
+# (512 -> 256 -> LayerNorm -> SiLU) ending in an 8-d real vector (the 2^3 bottleneck) in place of the 18 angles + feature-map circuit,
+# against the same CCG diagrams as classical tensors (wire dim 2 = 1 qubit per n/s/p wire, output 8 = 3 qubits), |cosine| InfoNCE (hs).
+# Same recipe as the VQC: Adam (text at lr, MLP at clr), weight decay 1e-4, 5-epoch warm-up then cosine, batch 256, patience 12.
+model_type: "tn"
+batch_size: 256
+lr: 0.003
+clr: 0.0001
+patience: 12
+min_delta: 0.001
+epochs: 100
+embedding_dim: 8
+out_dim: 512
+loss: "hs"
+temperature: 0.07
+label_smoothing: 0.1
+
+text:
+  n: 2
+  s: 2
+  p: 2
+  bond_dim: 8
+  max_order: 3
+
+vision:
+  layers: 2
+  method: "mlp"
+
+dataset: "svo-probes"
