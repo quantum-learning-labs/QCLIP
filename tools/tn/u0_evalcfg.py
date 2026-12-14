@@ -3,6 +3,7 @@ usage: u0_evalcfg.py <run config.yaml> <mode> <out.yaml> [only=name,name]
 Writes out.yaml (test sets only changed: benchmark refuses a --config whose model keys differ) and prints the vision --set flags.
 modes  psg_gt      PSG test pool (coco_psg) + SugarCrepe PSG items on PSG ground-truth graphs (graph models only)
        psg_react   PSG test pool (2170 images, all in COCO val2017) on the REACT++ eval graphs (same graph file as suite_react)
+       psg_clip    PSG test pool on global CLIP vectors (vision.method clip reference models)
        suite_react COCO5k, ARO, SVO, SugarCrepe, Winoground on REACT++ eval graphs (data/react/*_eval*), as B1 (tn_s7b_b1_s0)
 graph (hard) models read REACT++ files with graph_negatives=1 so every predicate symbol exists (NOTES 2026-11-28)."""
 import sys, copy, yaml
@@ -21,6 +22,9 @@ if mode == 'psg_gt':
 elif mode == 'psg_react':
     v.update(graph_path='data/react/graphs_eval_tw1.pt', crops_path='data/react/crops_eval.pt')
     test = {'coco_psg_react': T('data/psg/splits/validation_psg.pkl', 'data/react/img_coco_val2017.pt')}
+elif mode == 'psg_clip':   # frozen-CLIP image side (reference rows, e.g. tn_s9_hyb_s0): PSG test pool on global CLIP vectors
+    assert c['vision']['method'] == 'clip'
+    test = {'coco_psg_clip': T('data/psg/splits/validation_psg.pkl', 'data/mscoco/processed/image_embeddings.pt')}
 elif mode == 'suite_react':
     v.update(graph_path='data/react/graphs_eval_tw1.pt', crops_path='data/react/crops_eval.pt')
     test = copy.deepcopy(yaml.safe_load(open('configs/tn/u0_react.yaml'))['dataset']['test'])
