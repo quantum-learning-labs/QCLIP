@@ -63,6 +63,9 @@ ap.add_argument('--vinit_ent', type=float, default=-1.0)   # >= 0: init scale of
 ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr', type=float, default=0.0); ap.add_argument('--noun_lr', type=float, default=0.0)   # verb angle init scale (0.01 = near identity, lazy) / separate verb LR (0 = --lr)
 ap.add_argument('--entpow', action='store_true')   # with --evalck: per-verb entangling power (linear entropy of rho_A on Haar / training product inputs), distance from the product input, verb-negative accuracy
 ap.add_argument('--evalck', default='')   # checkpoint: no training; test evaluation only -> <out>.json
+ap.add_argument('--anchor', type=float, default=0.0)   # lambda > 0: noun states sqrt(1-l)|n> + sqrt(l)|0..0>, normalised (shared anchor: mean noun state ||nbar||^2 >= ~l; gradient-capable amplitude readout)
+ap.add_argument('--img_product', action='store_true')   # ps/re readouts: image state h = h_A (x) h_B (product across the subject/object cut; no image entanglement)
+ap.add_argument('--resources', default='')   # checkpoint|init: quantum-resource diagnostics (res_quantum.py) -> <out>.json
 ap.add_argument('--fisher', default='')   # checkpoint: no training; per-word Jacobian ranks, data Fisher spectra, per-word train/val accuracy -> <out>.json
 args = ap.parse_args()
 torch.manual_seed(args.seed); np.random.seed(args.seed)
@@ -192,11 +195,16 @@ class SlotSVO(nn.Module):
                 Mv = v[:, k:k + DV * DV].reshape(len(idx), DV, DV); H = torch.cat([H, (0.5 * (Mv + Mv.conj().transpose(-1, -2))).reshape(len(idx), -1)], -1); k += DV * DV
             H = nrm(H)
             return H if args.readout == 'local' else torch.cat([H, nrm(v[:, k:])], -1)
+        if args.img_product:                                   # product image state across the slot cut (first 2*DIM outputs used)
+            assert not args.verbwire and args.readout in ('ps', 're')
+            return torch.einsum('ia,ib->iab', nrm(v[:, :DIM]), nrm(v[:, DIM:2 * DIM])).reshape(len(idx), -1)
         return nrm(v)
     def text(s, caps):                                          # --normtrain: unit caption state in training AND evaluation (no norm / p0 prior anywhere)
         t = s.text_raw(caps); return t / t.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12) if args.normtrain else t
     def nstate(s, P):                                           # noun states from gathered (masked) noun parameters
-        return msp_state(P) if args.noun_ansatz == 'msp' else circuit(P, NQ + args.anc_noun)[:, :, 0].reshape(len(P), DIM, -1)[:, :, 0]
+        v = msp_state(P) if args.noun_ansatz == 'msp' else circuit(P, NQ + args.anc_noun)[:, :, 0].reshape(len(P), DIM, -1)[:, :, 0]
+        if args.anchor > 0: v = F.normalize(math.sqrt(1 - args.anchor) * v + math.sqrt(args.anchor) * F.one_hot(torch.zeros(len(v), dtype=torch.long, device=v.device), v.shape[-1]).to(v.dtype), dim=-1)
+        return v
     def gather(s, caps):
         c = torch.tensor(caps, device=dev); g = lambda i: s.noun[i] * s.nmask[i] if args.noun_ansatz == 'hea' else s.noun[i]
         return g(c[:, 0]), s.verb[c[:, 1]] * s.vmask[c[:, 1]], g(c[:, 2])
@@ -472,6 +480,11 @@ def entpow(K=256):
         out.append({'verb': iv[v], 'n_train': int(NV_[v]), 'e_haar': e_h, 'e_ctx': e_c, 'dev_ctx': dev_c, 'n_test_vneg': int(m.sum()),
                     'acc_test_vneg': acc(P[m], N[m]) if m.any() else None})
     model.train(); return out
+if args.resources:
+    if args.resources != 'init': model.load_state_dict(torch.load(args.resources, map_location=dev))
+    import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import importlib; _res_run = importlib.import_module(os.environ.get('RES_MODULE', 'res_quantum')).run
+    r = _res_run(globals()); r['args'] = vars(args); json.dump(r, open(args.out + '.json', 'w'), indent=1)
+    print('RESOURCES done', f"{r['seconds']:.0f}s", flush=True); raise SystemExit
 if args.fisher: fisher_analysis(); raise SystemExit
 if args.evalck:
     model.load_state_dict(torch.load(args.evalck, map_location=dev)); r = {'evalck': args.evalck, 'split_id': record['id'], 'test': evaluate('test'), 'args': vars(args)}
