@@ -121,6 +121,9 @@ def build_experiment(config, device):
                              eval_chunk=config['text'].get('eval_chunk'),
                              word_dropout=config['text'].get('word_dropout', 0.0), affine=affine,
                              oov_init=config['text'].get('oov_init', 'random')).to(device)
+        if config['text'].get('word_warmup') or config['text'].get('word_stopgrad'):
+            if config['text'].get('compose', 'tn') != 'hybrid': raise ValueError('text.word_warmup / word_stopgrad need text.compose: hybrid')
+            text_model.word_warmup = int(config['text'].get('word_warmup') or 0); text_model.word_stopgrad = bool(config['text'].get('word_stopgrad'))
         loss_fn = classical_loss(config)
         if getattr(image_model, 'struct', None) is not None:   # references only (not submodules: no shared parameters)
             image_model.struct.__dict__['text'] = text_model; image_model.struct.__dict__['image'] = image_model

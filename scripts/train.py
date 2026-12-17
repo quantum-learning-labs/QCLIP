@@ -127,6 +127,16 @@ if __name__ == "__main__":
                     rows = list(csv.reader(open(src / name)))
                     with open(dst / name, 'w', newline='') as f:
                         csv.writer(f).writerows([rows[0]] + [r for r in rows[1:] if int(r[0]) <= resume_ck['epoch']])
+    elif args.init_from and config.get('init_partial'):
+        # U0.1 warm start (init_partial: [prefixes]): load a checkpoint of a SMALLER model of the same data (e.g. G1SP into U0);
+        # only parameters under the listed prefixes may be missing (e.g. bow_proj, extra.mix, struct.geo): they keep their init
+        ck = torch.load(args.init_from, map_location='cpu', weights_only=False); allow = tuple(config['init_partial'])
+        for name, mdl in (('text', text_model), ('image', image_model)):
+            missing, unexpected = mdl.load_state_dict(ck[name], strict=False)
+            bad = [k for k in missing if not k.startswith(allow)]
+            if unexpected or bad: raise RuntimeError(f"init_partial {name}: unexpected {unexpected[:3]}, missing outside {allow}: {bad[:3]}")
+            print(f"init_partial {name}: kept init for {missing}")
+        print(f"Initialised weights (partial) from {args.init_from} (epoch {ck.get('epoch')})")
     elif args.init_from:
         ck = CheckpointManager.load_model(args.init_from, image_model, text_model, DEV)
         print(f"Initialised weights from {args.init_from} (epoch {ck.get('epoch')})")
@@ -160,8 +170,13 @@ if __name__ == "__main__":
     if config['text'].get('tokens') and not args.resume:   # step 6: token modifiers = identity after init (and init_orth)
         text_model.tokens_reset()
     if config.get('ema'):   # step 5: EMA of the text weights (validation and checkpoints use it)
-        if args.resume: raise NotImplementedError('ema with --resume: the EMA shadow is not saved in the training state')
-        trainer.ema_init(config['ema'])
+        trainer.ema_init(config['ema'])   # shadow = the loaded weights (a checkpoint holds the EMA weights)
+        if args.resume:
+            st_ema = resume_ck['state'].get('ema')
+            if st_ema is None: raise NotImplementedError('ema with --resume: this checkpoint has no live weights (saved before U0.1)')
+            with torch.no_grad():   # live weights back into the model; the shadow keeps the EMA weights
+                for p, l in zip(text_model.parameters(), st_ema['live']): p.copy_(l.to(p.device))
+            trainer.ema_t = st_ema['t']; print(f"EMA resumed (t {trainer.ema_t})")
     trainer.tn_stats = bool(config.get('tn_stats', False))   # step-4 diagnostics: trainstats.csv / paramstats.csv
     if trainer.tn_stats: text_model.stats = []
     trainer.hard_negatives = bool(config.get('hard_negatives', False))   # add each caption's negative image to the softmax

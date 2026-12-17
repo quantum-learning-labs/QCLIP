@@ -88,7 +88,9 @@ class RunManager:
                         "numpy": (lambda s: (s[0], torch.from_numpy(s[1].astype(np.int64)), *s[2:]))(np.random.get_state()),
                         "python": random.getstate()},   # (tensors, not arrays: torch.load defaults to weights_only)
                 "best_metric": best_metric, "patience_counter": patience_counter, "perf": self.perf,
-                "norm0": getattr(self.trainer.text_model, '_norm0', None)}   # tn_stats: init norms (paramstats *_rel)
+                "norm0": getattr(self.trainer.text_model, '_norm0', None),   # tn_stats: init norms (paramstats *_rel)
+                # ema: saved while the EMA weights are swapped in, so trainer.ema holds the LIVE weights (exact --resume)
+                "ema": None if self.trainer.ema is None else {"live": [t.detach().cpu().clone() for t in self.trainer.ema], "t": self.trainer.ema_t}}
 
     def _log_perf(self, epoch, train_s, n_samples, val_s):
         # run_meta.json: speed, memory, parameter counts
@@ -214,6 +216,9 @@ class RunManager:
                 if anneal and w0:   # purity penalty annealed linearly from purity_weight to 0 over purity_anneal_epochs
                     self.trainer.loss_fn.purity_weight = w0 * max(0.0, 1.0 - epoch / anneal)
                 if torch.cuda.is_available(): torch.cuda.reset_peak_memory_stats()
+                tm_ = self.trainer.text_model
+                if getattr(tm_, 'word_warmup', 0):   # text.word_warmup: no lexical path for the first K epochs (validation too)
+                    tm_.word_off = epoch < tm_.word_warmup
                 loss = self.trainer.train_epoch(train_loader, eval_mapper)
                 elapsed_time = time.time() - start_time
                 self._log_stats(epoch)

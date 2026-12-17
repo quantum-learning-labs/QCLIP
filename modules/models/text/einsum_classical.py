@@ -69,6 +69,10 @@ class TNModel(nn.Module):
         if mix_fixed is not None and not hybrid:
             raise ValueError("text.mix_fixed needs text.compose: hybrid")
         self.mix_fixed = mix_fixed
+        # U0.1 word-order fixes (hybrid only; set by the factory, default off = unchanged): word_warmup (text.word_warmup: K)
+        # trains the TN path alone for the first K epochs (the trainer sets word_off); word_stopgrad (text.word_stopgrad) stops
+        # the lexical path's gradient into the word vectors, so they are trained through the TN path only
+        self.word_warmup, self.word_off, self.word_stopgrad = 0, False, False
         # eval_chunk (text.eval_chunk, default off): no-grad forwards (validation/benchmarks encode ~2.5k captions at once) run
         # in chunks of at most this many captions; rows are independent, so only peak memory changes (wide bonds OOM'd 24 GB)
         self.eval_chunk = eval_chunk
@@ -529,7 +533,7 @@ class TNModel(nn.Module):
 
         if self.engine == 'levelwise':
             output = self._centred(groups) if self.centre else self._levelwise(groups)
-            if self.hybrid:
+            if self.hybrid and not self.word_off:   # word_off: text.word_warmup epochs (set by the trainer), TN path alone
                 output = (torch.nn.functional.normalize(output, p=2, dim=-1, eps=1e-12)
                           + self.extra['mix'] * torch.nn.functional.normalize(self._bow_vec(batch), p=2, dim=-1, eps=1e-12))
             self._record(output)
@@ -606,11 +610,11 @@ class TNModel(nn.Module):
         else:
             uniq, inv = np.unique(np.asarray(rows, dtype=np.int64), return_inverse=True)
             uniq = torch.from_numpy(uniq).to(device)
-            if torch.is_grad_enabled():   # training: RowAdam updates exactly these word rows
+            if torch.is_grad_enabled() and not self.word_stopgrad:   # training: RowAdam updates exactly these word rows
                 leaf = self._bank(b).detach().index_select(0, uniq).requires_grad_()
                 self._active.append((b, uniq, leaf))
-            else:
-                leaf = self._bank(b).index_select(0, uniq)
+            else:   # eval, or text.word_stopgrad: the word path trains bow_proj (and word_base) only, never the word rows
+                leaf = self._bank(b).detach().index_select(0, uniq)
             vecs = leaf.index_select(0, torch.from_numpy(inv).to(device))
             if self.word_scale is not None:
                 vecs = vecs + self.extra['word_base']
