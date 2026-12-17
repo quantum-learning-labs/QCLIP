@@ -65,6 +65,7 @@ ap.add_argument('--entpow', action='store_true')   # with --evalck: per-verb ent
 ap.add_argument('--evalck', default='')   # checkpoint: no training; test evaluation only -> <out>.json
 ap.add_argument('--anchor', type=float, default=0.0)   # lambda > 0: noun states sqrt(1-l)|n> + sqrt(l)|0..0>, normalised (shared anchor: mean noun state ||nbar||^2 >= ~l; gradient-capable amplitude readout)
 ap.add_argument('--img_product', action='store_true')   # ps/re readouts: image state h = h_A (x) h_B (product across the subject/object cut; no image entanglement)
+ap.add_argument('--img_rank', type=int, default=0)   # ps/re: image state = sum_k a_k (x) b_k (Schmidt rank <= r) from the first 2*r*DIM head outputs; r*2*DIM = DIM^2 matches the free head
 ap.add_argument('--resources', default='')   # checkpoint|init: quantum-resource diagnostics (res_quantum.py) -> <out>.json
 ap.add_argument('--fisher', default='')   # checkpoint: no training; per-word Jacobian ranks, data Fisher spectra, per-word train/val accuracy -> <out>.json
 args = ap.parse_args()
@@ -195,6 +196,10 @@ class SlotSVO(nn.Module):
                 Mv = v[:, k:k + DV * DV].reshape(len(idx), DV, DV); H = torch.cat([H, (0.5 * (Mv + Mv.conj().transpose(-1, -2))).reshape(len(idx), -1)], -1); k += DV * DV
             H = nrm(H)
             return H if args.readout == 'local' else torch.cat([H, nrm(v[:, k:])], -1)
+        if args.img_rank:
+            assert not args.verbwire and args.readout in ('ps', 're') and 2 * args.img_rank * DIM <= v.shape[1]
+            a = v[:, :args.img_rank * DIM].reshape(len(idx), args.img_rank, DIM); b = v[:, args.img_rank * DIM:2 * args.img_rank * DIM].reshape(len(idx), args.img_rank, DIM)
+            return nrm(torch.einsum('ika,ikb->iab', a, b).reshape(len(idx), -1))
         if args.img_product:                                   # product image state across the slot cut (first 2*DIM outputs used)
             assert not args.verbwire and args.readout in ('ps', 're')
             return torch.einsum('ia,ib->iab', nrm(v[:, :DIM]), nrm(v[:, DIM:2 * DIM])).reshape(len(idx), -1)
