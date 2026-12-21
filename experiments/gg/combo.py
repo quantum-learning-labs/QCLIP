@@ -12,7 +12,9 @@ for ss in st['train']:
         cn.update(s['nouns']); cm.update(w for ms in s['mods'] for w in ms); ct.update(t for _, p, _ in s['frames'] for t in p.split())
 V = {'n': G.Vocab(cn, 3000), 'm': G.Vocab(cm, 2000), 't': G.Vocab(ct, 2000)}
 def load(run):
+    global NOBJ_SET
     a = json.loads(open(f'{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
+    G.NOBJ = a.get('nobj', 12) if a['arm'] != 'blind' else G.NOBJ
     m = G.GG(V, a['arm'], d=a['d']).to(dev); m.load_state_dict(torch.load(f'{run}/best.pt', map_location=dev)); m.eval(); return m
 Mi, Mb = load(sys.argv[1]), load(sys.argv[2])
 Str = G.sites(G.D + 'react/graphs_train.pt', G.D + 'react/crops_train.pt'); Sev = G.sites(G.D + 'react/graphs_eval.pt', G.D + 'react/crops_eval.pt')

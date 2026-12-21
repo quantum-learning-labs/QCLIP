@@ -33,13 +33,21 @@ def brute(model, st, s, i):
             for k, j in enumerate(asg):
                 lp = lp + st['logpi'][i, j] + T['n'][i, j, n[0, k]]
                 for mi in m[0, k]:
-                    if mi >= 0: lp = lp + T['m'][i, j, mi]
+                    if mi >= 0:
+                        lp = lp + T['m'][i, j, mi]
+                        if model.arm == 'ggp':
+                            sh = model.mtn(n[0, k].clamp(min=0)) @ model.mtm.t()
+                            lp = lp + sh[mi] - torch.logsumexp(T['m'][i, j] + sh, -1)
             for f, (a, p, c) in enumerate(s['frames']):
                 ja, jc = asg[a], asg[c]
                 for t in tok[0, f]:
                     if t >= 0: lp = lp + T['t'][i, ja, jc, t]
-                if model.arm in ('gg', 'ctx'):
-                    e = model.eta(phi, tok)[0, f]; lp = lp + F.logsigmoid(e[ja] - e[jc])
+                if model.arm in ('gg', 'ctx', 'ggp'):
+                    e = model.eta(phi, tok)[0, f]; dl = e[ja] - e[jc]
+                    if model.arm == 'ggp':
+                        et = model.eta(F.normalize(model.wt(n.clamp(min=0)), dim=-1), tok, model.At, model.Ut, model.sgt)[0, f]
+                        dl = dl + et[a] - et[c]
+                    lp = lp + F.logsigmoid(dl)
                 elif model.arm == 'bil':
                     full = model.loglik  # bilinear checked through equality of the two code paths below
                     tm = (tok >= 0).float(); tk = tok.clamp(min=0)
@@ -51,10 +59,11 @@ def brute(model, st, s, i):
         return torch.logsumexp(torch.stack(tot), 0).item()
 
 ok = True
-for arm in ('gg', 'verb', 'bil', 'blind'):
+for arm in ('gg', 'verb', 'bil', 'blind', 'ggp'):
     model = G.GG(V, arm, d=8).to(dev)
     with torch.no_grad():
         model.A.normal_(0, .5); model.sg.normal_(0, 1.)
+        if arm == 'ggp': model.At.normal_(0, .5); model.sgt.normal_(0, 1.); model.mtn.weight.normal_(0, 1.)
     st = model.image_state(S, torch.arange(I), dev)
     cap = [c.to(dev) for c in G.encode_all(caps, V)]
     ll = model.loglik(st, cap, img_of)

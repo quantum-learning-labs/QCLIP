@@ -72,7 +72,7 @@ def sites(graph_file, crops_file):
     G = torch.load(graph_file, map_location='cpu', weights_only=False); C = torch.load(crops_file, map_location='cpu', weights_only=False)
     st, sc, bx = G['obj_start'], G['obj_score'], G['obj_box']
     I = len(st) - 1
-    feat = torch.zeros(I, NOBJ, 512, dtype=torch.float16); geom = torch.zeros(I, NOBJ, 6); mask = torch.zeros(I, NOBJ, dtype=torch.bool)
+    feat = torch.zeros(I, NOBJ, 512, dtype=torch.float16); geom = torch.zeros(I, NOBJ, 6); mask = torch.zeros(I, NOBJ, dtype=torch.bool); boxes = torch.zeros(I, NOBJ, 4)
     for r in range(I):
         a, b = int(st[r]), int(st[r + 1])
         if b == a: continue
@@ -80,8 +80,8 @@ def sites(graph_file, crops_file):
         o = torch.argsort(sc[a:b], descending=True)[:NOBJ]; n = len(o); bb = box[o]
         w = (bb[:, 2] - bb[:, 0]).clamp(min=1) / W; h = (bb[:, 3] - bb[:, 1]).clamp(min=1) / H
         geom[r, :n] = torch.stack([(bb[:, 0] + bb[:, 2]) / 2 / W, (bb[:, 1] + bb[:, 3]) / 2 / H, w, h, (w * h).log(), sc[a:b][o]], 1)
-        feat[r, :n] = C[a:b][o].to(torch.float16); mask[r, :n] = True
-    return dict(feat=feat, geom=geom, mask=mask, glob=G['glob'].to(torch.float16), key=G['key'])
+        feat[r, :n] = C[a:b][o].to(torch.float16); mask[r, :n] = True; boxes[r, :n] = bb
+    return dict(feat=feat, geom=geom, mask=mask, glob=G['glob'].to(torch.float16), key=G['key'], box=boxes)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------- model
@@ -101,6 +101,10 @@ class GG(nn.Module):
         self.U = nn.Parameter(torch.randn(Vt, r, d) * .3); self.sg = nn.Parameter(torch.zeros(Vt, r))
         if arm == 'bil': self.Wb = nn.Parameter(torch.randn(Vt, r, d) * .3)
         if arm == 'blind': self.wemb = nn.Embedding(len(V['n']), d)
+        if arm == 'ggp':   # text prior inside the role layer and the modifier head (product with the image factors)
+            self.wt = nn.Embedding(len(V['n']), d); self.At = nn.Parameter(torch.zeros(d, d))
+            self.Ut = nn.Parameter(torch.randn(Vt, r, d) * .3); self.sgt = nn.Parameter(torch.zeros(Vt, r))
+            self.mtn = nn.Embedding(len(V['n']), 32); nn.init.zeros_(self.mtn.weight); self.mtm = nn.Parameter(torch.randn(len(V['m']), 32) * .1)
         if arm == 'ctx': self.cn = nn.Parameter(torch.zeros(len(V['n']), 16)); self.ct = nn.Parameter(torch.randn(Vt, 16) * .1)
 
     # site states for a batch of images
@@ -125,12 +129,13 @@ class GG(nn.Module):
         if null_first: lp = torch.cat([getattr(self, f'lp0_{nm}').expand_as(lp[..., :1, :]), lp[..., 1:, :]], -2)
         return lp
 
-    def eta(self, phi, tok):
+    def eta(self, phi, tok, A=None, U=None, sg=None):
         """role potential of each frame's predicate at each site: phi [P, M, d], tok [P, F, T] -> [P, F, M]."""
-        base = torch.einsum('pmd,de,pme->pm', phi, self.A, phi)[:, None]
+        A = self.A if A is None else A; U = self.U if U is None else U; sg = self.sg if sg is None else sg
+        base = torch.einsum('pmd,de,pme->pm', phi, A, phi)[:, None]
         tm = (tok >= 0).float(); tk = tok.clamp(min=0)
-        u = self.U[tk]                                                                                   # [P,F,T,r,d]
-        q = torch.einsum('pftrd,pmd->pftrm', u, phi).pow(2) * self.sg[tk][..., None]
+        u = U[tk]                                                                                        # [P,F,T,r,d]
+        q = torch.einsum('pftrd,pmd->pftrm', u, phi).pow(2) * sg[tk][..., None]
         return base + (q.sum(3) * tm[..., None]).sum(2)
 
     def tables(self, phi, null_first=True):
@@ -147,7 +152,7 @@ class GG(nn.Module):
         T['t'] = torch.log_softmax(lg, -1)
         return T
 
-    def loglik(self, st, cap, img_of):
+    def loglik(self, st, cap, img_of, extra=None):
         """st: image state (tensors [I, ...]); cap: caption tensors [P, ...]; img_of: [P] image row of each caption -> log p(c | i) [P]."""
         n, m, fr, tok, pl = cap
         P = n.shape[0]; dev = n.device
@@ -174,6 +179,12 @@ class GG(nn.Module):
         Tm = T['m'].permute(0, 2, 1)                                                                      # [I, Vm, M]
         lm = Tm[io[:, None, None], mm_]                                                                   # [P, K+1, MM, M]
         U = U + (lm * (m >= 0).float()[..., None]).sum(2)
+        if self.arm == 'ggp':   # modifier text factor: p(m | site, noun word) ~ p_img(m | site) exp(sh(noun, m)), normalised per (site, noun)
+            sh = self.mtn(nn_) @ self.mtm.t()                                                             # [P, K+1, Vm]
+            logZ = torch.logsumexp(T['m'][io][:, None, :, :] + sh[:, :, None, :], -1)                    # [P, K+1, M]
+            nm_ = (m >= 0).float()
+            U = U + (torch.gather(sh, 2, mm_) * nm_).sum(-1, keepdim=True) - nm_.sum(-1, keepdim=True) * logZ
+        if extra is not None: U = U + extra                                                             # (diagnostics: d logp / d extra = site posterior)
         pad = (n < 0)
         U = torch.where(pad[..., None], torch.cat([torch.zeros(P, K + 1, 1, device=dev), torch.full((P, K + 1, M - 1), NEG, device=dev)], -1), U)
         # frame factors E [P, F+1, M, M] (subject site, object site)
@@ -189,7 +200,12 @@ class GG(nn.Module):
             E = Et + F.logsigmoid(delta)
         else:
             e = self.eta(phi, tok)                                                                        # [P, F+1, M]
-            E = Et + F.logsigmoid(e[:, :, :, None] - e[:, :, None, :])
+            dl = e[:, :, :, None] - e[:, :, None, :]
+            if self.arm == 'ggp':   # + text role potential of the frame's subject / object noun words
+                et = self.eta(F.normalize(self.wt(nn_), dim=-1), tok, self.At, self.Ut, self.sgt)       # [P, F+1, K+1]
+                ts = torch.gather(et, 2, fr[..., 0:1].clamp(max=K)); to = torch.gather(et, 2, fr[..., 1:2].clamp(max=K))
+                dl = dl + (ts - to)[..., None]
+            E = Et + F.logsigmoid(dl)
         fm = (tok[:, :, 0] >= 0)
         E = torch.where(fm[..., None, None], E, torch.zeros_like(E))
         # sum-product along the elimination plan
@@ -213,8 +229,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
+    ap.add_argument('--nobj', type=int, default=12)
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
+    global NOBJ; NOBJ = a.nobj
     torch.manual_seed(a.seed); random.seed(a.seed); dev = 'cuda'
     os.makedirs(a.out, exist_ok=True)
     log = open(f'{a.out}/log.txt', 'a')
@@ -340,7 +358,7 @@ def run_tests(model, V, st, Sev, Str, tri, evaluate_ll, encode_all, say, smoke):
         res['svo_std'][kind] = (lp > ln)[mk].float().mean().item()
     say('svo_std', res['svo_std'])
     # COCO5k retrieval: t2i by log p(c|i); i2t by PMI log p(c|i) - log mean_bank p(c|i'), bank = 1000 training images
-    if model.arm not in ('blind', 'ctx'):
+    if model.arm not in ('blind', 'ctx', 'ggp'):
         res['coco5k'] = coco5k(model, V, st, Sev, Str, tri, encode_all, say, smoke)
     return res
 

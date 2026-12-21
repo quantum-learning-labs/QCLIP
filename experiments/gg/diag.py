@@ -9,6 +9,7 @@ import gg as G
 
 run = sys.argv[1]; args = json.loads(open(f'{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
 dev = 'cuda'; torch.manual_seed(0)
+G.NOBJ = args.get('nobj', 12)
 st = pickle.load(open(G.ST, 'rb'))
 cn, cm, ct = collections.Counter(), collections.Counter(), collections.Counter()
 for ss in st['train']:
