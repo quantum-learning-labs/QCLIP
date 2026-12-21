@@ -1,0 +1,393 @@
+"""Grounded structured generation (GG), exact classical simulation of the circuit design (reports/2026-12-21_grafted_generation_risks.md,
+plan reports/2026-12-21_grounded_generation_plan.md).
+
+Image = sites (null, global, up to NOBJ REACT detections); site register state phi_j = normalise(W [CLIP crop | box geometry]) in R^d.
+Caption = nouns (+ modifiers) and frames (subject noun, predicate tokens, object noun) from experiments/gg/structure.py.
+  p(c | i) = sum over noun -> site assignments  prod_k pi(j_k) p(n_k | j_k) prod_m p(m | j_k)
+             prod_frames  prod_t p(t | j_s, j_o)  *  rho(s -> subj | pred, j_s, j_o)
+Word heads are Born vocabulary measurements, p(w | j) proportional to p0(w) e^{b_w} (lam + (1 - lam) d <phi_j|E_w|phi_j>), E_w = |e_w><e_w|;
+the null site emits the fixed unigram prior p0 (risk B: no side channel). The frame-token head is symmetric in (j_s, j_o), so direction
+lives only in the role layer rho = sigmoid(eta(j_s) - eta(j_o)), eta = local quadratic (trace) potential of the predicate (shared + per-token
+rank-r terms; Prop A2/A3). The sum over assignments is exact (sum-product on the caption's noun forest).
+Arms: gg | blind (sites = the nouns' own word embeddings: text-only prior) | verb (no role layer; direction inside the token softmax, A1) |
+      bil (antisymmetric bilinear role term instead of potentials, A3) | ctx (nouns also conditioned on the frame's predicate tokens, B1).
+  PYTHONPATH=. python experiments/gg/gg.py --arm gg --seed 0 --out out/gg/runs/gg_s0"""
+import argparse, json, math, os, pickle, random, sys, time, collections
+import torch, torch.nn as nn, torch.nn.functional as F
+
+D = 'data/'; ST = 'out/gg/struct.pkl'
+K, MM, FF, TT, NOBJ = 6, 3, 5, 4, 12          # nouns, modifiers per noun, frames, tokens per predicate, detections per image
+NEG = -1e4
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- data
+class Vocab:
+    def __init__(self, counter, size):
+        self.words = ['<unk>'] + [w for w, _ in counter.most_common(size)]
+        self.idx = {w: i for i, w in enumerate(self.words)}
+        tot = sum(counter.values()); kept = sum(counter[w] for w in self.words[1:])
+        p = [max(tot - kept, 1)] + [counter[w] for w in self.words[1:]]
+        self.logp0 = torch.tensor(p, dtype=torch.float).div(sum(p)).log()
+    def __call__(self, w): return self.idx.get(w, 0)
+    def __len__(self): return len(self.words)
+
+
+def plan(nk, frames):
+    """Leaf elimination order on the noun forest: [(child, parent, frame, child_is_subj)]."""
+    adj = collections.defaultdict(list)
+    for f, (a, _, c) in enumerate(frames): adj[a].append((c, f, True)); adj[c].append((a, f, False))
+    alive, steps, used = set(range(nk)), [], set()
+    while True:
+        leaves = [k for k in sorted(alive) if len([e for e in adj[k] if e[1] not in used]) == 1]
+        if not leaves: break
+        k = leaves[0]; (p, f, subj) = [e for e in adj[k] if e[1] not in used][0]
+        steps.append((k, p, f, subj)); used.add(f); alive.discard(k)
+    return steps
+
+
+def encode(s, V):
+    """struct dict -> fixed-size int tensors (padding: noun slot K, frame slot FF, token/mod index -1)."""
+    nouns = s['nouns'][:K]; nk = len(nouns)
+    fr = [(a, p, c) for a, p, c in s['frames'] if a < nk and c < nk][:FF]
+    n = torch.full((K + 1,), -1, dtype=torch.long); n[:nk] = torch.tensor([V['n'](w) for w in nouns], dtype=torch.long)
+    m = torch.full((K + 1, MM), -1, dtype=torch.long)
+    for k, ms in enumerate(s['mods'][:nk]):
+        for i, w in enumerate(ms[:MM]): m[k, i] = V['m'](w)
+    f = torch.full((FF + 1, 2), K, dtype=torch.long); t = torch.full((FF + 1, TT), -1, dtype=torch.long)
+    for i, (a, p, c) in enumerate(fr):
+        f[i] = torch.tensor([a, c])
+        for j, w in enumerate(p.split()[:TT]): t[i, j] = V['t'](w)
+    pl = torch.tensor([[K, K, FF, 1]] * FF, dtype=torch.long)
+    for i, st in enumerate(plan(nk, fr)): pl[i] = torch.tensor([st[0], st[1], st[2], int(st[3])])
+    return n, m, f, t, pl
+
+
+def encode_all(lst, V):
+    cols = list(zip(*[encode(s, V) for s in lst]))
+    return [torch.stack(c) for c in cols]
+
+
+def sites(graph_file, crops_file):
+    """All images of a REACT graph file -> obj feats [I, NOBJ, 512] fp16, geom [I, NOBJ, 6], mask [I, NOBJ], glob [I, 512]."""
+    G = torch.load(graph_file, map_location='cpu', weights_only=False); C = torch.load(crops_file, map_location='cpu', weights_only=False)
+    st, sc, bx = G['obj_start'], G['obj_score'], G['obj_box']
+    I = len(st) - 1
+    feat = torch.zeros(I, NOBJ, 512, dtype=torch.float16); geom = torch.zeros(I, NOBJ, 6); mask = torch.zeros(I, NOBJ, dtype=torch.bool)
+    for r in range(I):
+        a, b = int(st[r]), int(st[r + 1])
+        if b == a: continue
+        box = bx[a:b]; W = box[:, 2].max().clamp(min=1); H = box[:, 3].max().clamp(min=1)
+        o = torch.argsort(sc[a:b], descending=True)[:NOBJ]; n = len(o); bb = box[o]
+        w = (bb[:, 2] - bb[:, 0]).clamp(min=1) / W; h = (bb[:, 3] - bb[:, 1]).clamp(min=1) / H
+        geom[r, :n] = torch.stack([(bb[:, 0] + bb[:, 2]) / 2 / W, (bb[:, 1] + bb[:, 3]) / 2 / H, w, h, (w * h).log(), sc[a:b][o]], 1)
+        feat[r, :n] = C[a:b][o].to(torch.float16); mask[r, :n] = True
+    return dict(feat=feat, geom=geom, mask=mask, glob=G['glob'].to(torch.float16), key=G['key'])
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- model
+class GG(nn.Module):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None):
+        super().__init__()
+        self.arm, self.d, self.lam = arm, d, lam
+        self.enc = nn.Linear(512 + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
+        self.sal = nn.Linear(512 + 6, 1); self.null_logit = nn.Parameter(torch.zeros(()))
+        self.phi_null = nn.Parameter(F.normalize(torch.randn(d), dim=0))
+        for nm, v in (('n', V['n']), ('m', V['m']), ('t', V['t'])):
+            self.register_buffer(f'lp0_{nm}', v.logp0.clone())
+            setattr(self, f'E_{nm}', nn.Parameter(torch.randn(len(v), d)))
+            setattr(self, f'b_{nm}', nn.Parameter(torch.zeros(len(v))))
+        Vt = len(V['t'])
+        self.A = nn.Parameter(torch.zeros(d, d))                       # shared role potential (eta) / shared antisymmetric form (bil)
+        self.U = nn.Parameter(torch.randn(Vt, r, d) * .3); self.sg = nn.Parameter(torch.zeros(Vt, r))
+        if arm == 'bil': self.Wb = nn.Parameter(torch.randn(Vt, r, d) * .3)
+        if arm == 'blind': self.wemb = nn.Embedding(len(V['n']), d)
+        if arm == 'ctx': self.cn = nn.Parameter(torch.zeros(len(V['n']), 16)); self.ct = nn.Parameter(torch.randn(Vt, 16) * .1)
+
+    # site states for a batch of images
+    def image_state(self, S, idx, dev):
+        f = S['feat'][idx].to(dev).float(); g = S['geom'][idx].to(dev); mk = S['mask'][idx].to(dev)
+        gl = S['glob'][idx].to(dev).float(); gg = torch.tensor([.5, .5, 1., 1., 0., 1.], device=dev).expand(len(idx), 6)
+        x = torch.cat([torch.cat([F.normalize(gl, dim=-1), gg], -1)[:, None], torch.cat([F.normalize(f, dim=-1), g], -1)], 1)   # [I,1+NOBJ,518]
+        phi = self.enc(x) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), NOBJ, -1)], 1)
+        phi = torch.cat([self.phi_null.expand(len(idx), 1, -1), phi], 1)
+        phi = F.normalize(phi, dim=-1)                                                                   # [I, M, d], M = 2 + NOBJ
+        valid = torch.cat([torch.ones(len(idx), 2, dtype=torch.bool, device=dev), mk], 1)
+        sal = torch.cat([self.null_logit.expand(len(idx), 1), self.sal(x).squeeze(-1)], 1)
+        logpi = torch.log_softmax(sal.masked_fill(~valid, NEG), -1)
+        return dict(phi=phi, valid=valid, logpi=logpi)
+
+    def born_logp(self, phi, nm, null_first=True):
+        """[..., M, d] -> [..., M, V] log p(w | site) (Born vocabulary measurement); site 0 = null emits p0 when null_first."""
+        E = F.normalize(getattr(self, f'E_{nm}'), dim=-1)
+        born = (phi @ E.t()).pow(2)
+        lp = getattr(self, f'lp0_{nm}') + getattr(self, f'b_{nm}') + torch.log(self.lam + (1 - self.lam) * self.d * born)
+        lp = torch.log_softmax(lp, -1)
+        if null_first: lp = torch.cat([getattr(self, f'lp0_{nm}').expand_as(lp[..., :1, :]), lp[..., 1:, :]], -2)
+        return lp
+
+    def eta(self, phi, tok):
+        """role potential of each frame's predicate at each site: phi [P, M, d], tok [P, F, T] -> [P, F, M]."""
+        base = torch.einsum('pmd,de,pme->pm', phi, self.A, phi)[:, None]
+        tm = (tok >= 0).float(); tk = tok.clamp(min=0)
+        u = self.U[tk]                                                                                   # [P,F,T,r,d]
+        q = torch.einsum('pftrd,pmd->pftrm', u, phi).pow(2) * self.sg[tk][..., None]
+        return base + (q.sum(3) * tm[..., None]).sum(2)
+
+    def tables(self, phi, null_first=True):
+        """per-image word tables from site states phi [I, M, d]: noun/modifier log p [I, M, V], frame-token log p [I, M, M, Vt]
+        (symmetric pair head; arm verb: direction-aware token softmax)."""
+        T = {'n': self.born_logp(phi, 'n', null_first), 'm': self.born_logp(phi, 'm', null_first)}
+        born = (phi @ F.normalize(self.E_t, dim=-1).t()).pow(2)
+        pair = .5 * (born[:, :, None] + born[:, None, :])
+        lg = self.lp0_t + self.b_t + torch.log(self.lam + (1 - self.lam) * self.d * pair)
+        if self.arm == 'verb':
+            q = torch.einsum('trd,imd->imtr', self.U, phi).pow(2)
+            et = (q * self.sg[None, None]).sum(-1) + torch.einsum('imd,de,ime->im', phi, self.A, phi)[..., None]   # [I, M, Vt]
+            lg = lg + et[:, :, None] - et[:, None, :]
+        T['t'] = torch.log_softmax(lg, -1)
+        return T
+
+    def loglik(self, st, cap, img_of):
+        """st: image state (tensors [I, ...]); cap: caption tensors [P, ...]; img_of: [P] image row of each caption -> log p(c | i) [P]."""
+        n, m, fr, tok, pl = cap
+        P = n.shape[0]; dev = n.device
+        nn_, mm_, tk = n.clamp(min=0), m.clamp(min=0), tok.clamp(min=0)
+        if self.arm == 'blind':   # sites = the caption's own noun embeddings (site k <-> noun k); no image
+            phi = F.normalize(self.wemb(nn_), dim=-1)                                                   # [P, K+1, d]
+            M = K + 1; eye = torch.eye(M, dtype=torch.bool, device=dev)[None].expand(P, -1, -1)
+            U = torch.where(eye, (self.lp0_n[nn_] * (n >= 0))[..., None], torch.full((P, M, M), NEG, device=dev))
+            T = self.tables(phi, null_first=False); io = torch.arange(P, device=dev)
+        else:
+            phi = st['phi'][img_of]; M = phi.shape[1]
+            T = st['T'] if 'T' in st else self.tables(st['phi']); io = img_of
+            Tn = T['n'].permute(0, 2, 1)                                                                  # [I, Vn, M]
+            U = st['logpi'][img_of][:, None, :] + Tn[io[:, None], nn_]                                    # [P, K+1, M]
+            if self.arm == 'ctx':   # nouns of frames also see the frame's predicate tokens (text side channel)
+                c = (self.ct[tk] * (tok >= 0).float()[..., None]).sum(2)                                   # [P, F+1, 16]
+                ctxk = torch.zeros(P, K + 1, 16, device=dev)
+                ctxk.scatter_add_(1, fr[..., 0:1].expand(-1, -1, 16), c); ctxk.scatter_add_(1, fr[..., 1:2].expand(-1, -1, 16), c)
+                sh = ctxk @ self.cn.t()                                                                   # [P, K+1, Vn]
+                logZ = torch.logsumexp(T['n'][io][:, None, :, :] + sh[:, :, None, :], -1)                 # [P, K+1, M]
+                U = U + torch.gather(sh, 2, nn_[..., None]) - logZ
+            U = U.masked_fill(~st['valid'][img_of][:, None, :], NEG)
+        # modifiers on the noun's site
+        Tm = T['m'].permute(0, 2, 1)                                                                      # [I, Vm, M]
+        lm = Tm[io[:, None, None], mm_]                                                                   # [P, K+1, MM, M]
+        U = U + (lm * (m >= 0).float()[..., None]).sum(2)
+        pad = (n < 0)
+        U = torch.where(pad[..., None], torch.cat([torch.zeros(P, K + 1, 1, device=dev), torch.full((P, K + 1, M - 1), NEG, device=dev)], -1), U)
+        # frame factors E [P, F+1, M, M] (subject site, object site)
+        Tt = T['t'].permute(0, 3, 1, 2)                                                                   # [I, Vt, M, M]
+        Et = (Tt[io[:, None, None], tk] * (tok >= 0).float()[..., None, None]).sum(2)                    # [P, F+1, M, M]
+        if self.arm == 'verb':
+            E = Et
+        elif self.arm == 'bil':
+            tm = (tok >= 0).float()
+            a = torch.einsum('pftrd,pmd->pftrm', self.U[tk], phi); b = torch.einsum('pftrd,pmd->pftrm', self.Wb[tk], phi)
+            delta = torch.einsum('pftr,pftrj,pftrl->pfjl', self.sg[tk] * tm[..., None], a, b); delta = delta - delta.transpose(2, 3)
+            delta = delta + torch.einsum('pjd,de,ple->pjl', phi, self.A - self.A.t(), phi)[:, None]
+            E = Et + F.logsigmoid(delta)
+        else:
+            e = self.eta(phi, tok)                                                                        # [P, F+1, M]
+            E = Et + F.logsigmoid(e[:, :, :, None] - e[:, :, None, :])
+        fm = (tok[:, :, 0] >= 0)
+        E = torch.where(fm[..., None, None], E, torch.zeros_like(E))
+        # sum-product along the elimination plan
+        B = U; ar = torch.arange(K + 1, device=dev)[None]
+        done = torch.cat([torch.zeros(P, 1, device=dev), torch.full((P, M - 1), NEG, device=dev)], -1)
+        for s_ in range(FF):
+            c, p, f, cs = pl[:, s_, 0], pl[:, s_, 1], pl[:, s_, 2], pl[:, s_, 3].bool()
+            real = (f < FF)
+            bc = B.gather(1, c[:, None, None].expand(-1, 1, M)).squeeze(1)                               # [P, M]
+            Ef = E.gather(1, f[:, None, None, None].expand(-1, 1, M, M)).squeeze(1)                       # [P, M, M]
+            Ef = torch.where(cs[:, None, None], Ef, Ef.transpose(1, 2))                                   # rows = child site
+            msg = torch.logsumexp(bc[:, :, None] + Ef, 1)                                                  # [P, M] over parent site
+            msg = torch.where(real[:, None], msg, torch.zeros_like(msg))
+            B = B.scatter_add(1, p[:, None, None].expand(-1, 1, M), msg[:, None])
+            B = torch.where((real[:, None] & (ar == c[:, None]))[..., None], done[:, None], B)
+        return torch.logsumexp(B, -1).sum(-1)
+
+
+# ----------------------------------------------------------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
+    ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
+    ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
+    a = ap.parse_args()
+    torch.manual_seed(a.seed); random.seed(a.seed); dev = 'cuda'
+    os.makedirs(a.out, exist_ok=True)
+    log = open(f'{a.out}/log.txt', 'a')
+    def say(*x):
+        s = ' '.join(str(y) for y in x); print(s, flush=True); log.write(s + '\n'); log.flush()
+    say('args', vars(a))
+    st = pickle.load(open(ST, 'rb'))
+    tr_df = pickle.load(open(D + 'mscoco/processed/tn/train.pkl', 'rb')); va_df = pickle.load(open(D + 'mscoco/processed/tn/val_holdout.pkl', 'rb'))
+    excl = set(json.load(open('out/gg/aro_overlap_coco_ids.json')))
+    cn, cm, ct = collections.Counter(), collections.Counter(), collections.Counter()
+    for ss in st['train']:
+        for s in ss:
+            cn.update(s['nouns']); cm.update(w for ms in s['mods'] for w in ms); ct.update(t for _, p, _ in s['frames'] for t in p.split())
+    V = {'n': Vocab(cn, 3000), 'm': Vocab(cm, 2000), 't': Vocab(ct, 2000)}
+    # images
+    Str = sites(D + 'react/graphs_train.pt', D + 'react/crops_train.pt'); Sev = sites(D + 'react/graphs_eval.pt', D + 'react/crops_eval.pt')
+    imtr = torch.load(D + 'react/img_coco_train2017.pt', weights_only=False)
+    def rows(df, ss, keep_excl=False):
+        caps, img = [], []
+        for iid, s5 in zip(df['image_id'], ss):
+            if (int(iid) in excl and not keep_excl) or int(iid) not in imtr: continue
+            for s in s5: caps.append(s); img.append(int(imtr[int(iid)].item()))
+        return caps, torch.tensor(img)
+    trc, tri = rows(tr_df, st['train']); vac, vai = rows(va_df, st['val'])
+    say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
+    if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
+    TR = encode_all(trc, V); VA = encode_all(vac, V)
+    model = GG(V, a.arm, d=a.d).to(dev)
+    say('params', sum(p.numel() for p in model.parameters()))
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+
+    def batch_ll(S, cap, img, grad):
+        u, inv = torch.unique(img, return_inverse=True)
+        stt = model.image_state(S, u, dev)
+        return model.loglik(stt, [c.to(dev) for c in cap], inv.to(dev))
+
+    def evaluate_ll(S, CAP, IMG, bs=256):
+        model.eval(); out = []
+        with torch.no_grad():
+            for i in range(0, len(IMG), bs):
+                out.append(batch_ll(S, [c[i:i + bs] for c in CAP], IMG[i:i + bs], False).cpu())
+        model.train(); return torch.cat(out)
+
+    # derived val swaps (eval only): role swaps of the first frame, modifier swaps between two modified nouns
+    def derive(lst):
+        rs, ms = [], []
+        for i, s in enumerate(lst):
+            if s['frames']:
+                a_, p_, c_ = s['frames'][0]
+                if s['nouns'][a_] != s['nouns'][c_]:
+                    q = dict(s); q['frames'] = [(c_, p_, a_)] + list(s['frames'][1:]); rs.append((i, q))
+            mk = [k for k, mm in enumerate(s['mods'][:K]) if mm]
+            if len(mk) >= 2 and s['mods'][mk[0]] != s['mods'][mk[1]]:
+                q = dict(s); q['mods'] = [list(x) for x in s['mods']]; q['mods'][mk[0]], q['mods'][mk[1]] = s['mods'][mk[1]], s['mods'][mk[0]]; ms.append((i, q))
+        return rs, ms
+    vr, vm = derive(vac)
+    def swap_acc(pairs, lst, img, S):
+        if not pairs: return float('nan')
+        P = encode_all([lst[i] for i, _ in pairs], V); N = encode_all([q for _, q in pairs], V); I = img[[i for i, _ in pairs]]
+        lp, ln = evaluate_ll(S, P, I), evaluate_ll(S, N, I)
+        return (lp > ln).float().mean().item()
+
+    best, bestep = -1e9, -1
+    if not a.eval_only:
+        # batches = all captions of a.bs images (keeps the per-image word tables small)
+        groups = collections.defaultdict(list)
+        for ci, ii in enumerate(tri.tolist()): groups[ii].append(ci)
+        groups = [torch.tensor(v) for v in groups.values()]; nimg = len(groups); step = 0; t0 = time.time()
+        for ep in range(a.epochs):
+            perm = torch.randperm(nimg)
+            for i in range(0, nimg, a.bs):
+                j = torch.cat([groups[g] for g in perm[i:i + a.bs].tolist()])
+                ll = batch_ll(Str, [c[j] for c in TR], tri[j], True)
+                loss = -ll.mean()
+                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 5.); opt.step(); step += 1
+                if step % 200 == 0: say(f'ep {ep} step {step} loss {loss.item():.3f} {time.time() - t0:.0f}s')
+            vll = evaluate_ll(Str, VA, vai).mean().item()
+            vrole = swap_acc(vr, vac, vai, Str); vmod = swap_acc(vm, vac, vai, Str)
+            say(f'EPOCH {ep} val_ll {vll:.4f} val_role_swap {vrole:.4f} val_mod_swap {vmod:.4f} ({len(vr)}/{len(vm)} pairs) {time.time() - t0:.0f}s')
+            if vll > best: best, bestep = vll, ep; torch.save(model.state_dict(), f'{a.out}/best.pt')
+        say(f'best epoch {bestep} val_ll {best:.4f}')
+    model.load_state_dict(torch.load(f'{a.out}/best.pt', map_location=dev))
+    res = {'arm': a.arm, 'seed': a.seed, 'best_epoch': bestep, 'val_ll': best,
+           'val_role_swap': swap_acc(vr, vac, vai, Str), 'val_mod_swap': swap_acc(vm, vac, vai, Str)}
+    res.update(run_tests(model, V, st, Sev, Str, tri, evaluate_ll, encode_all, say, a.smoke))
+    json.dump(res, open(f'{a.out}/results.json', 'w'), indent=1)
+    say('RESULTS', json.dumps(res))
+
+
+def run_tests(model, V, st, Sev, Str, tri, evaluate_ll, encode_all, say, smoke):
+    import pickle as pk
+    res = {}
+    def img_rows(mapfile, keys):
+        m = torch.load(mapfile, weights_only=False)
+        return torch.tensor([int(m[int(k)].item()) if int(k) in m else -1 for k in keys])
+    excl = set(json.load(open('out/gg/aro_overlap_coco_ids.json')))
+    vg = None
+    # text choice (pos vs swapped caption, same image)
+    for name, f, icol in (('svo_swap_full', 'svo-probes/processed/swap_full.pkl', 'pos_image_id'), ('svo_swap95', 'svo-probes/processed/swap.pkl', 'pos_image_id'),
+                          ('aro_rel', 'aro/processed/test_rel.pkl', 'image_id'), ('aro_att', 'aro/processed/test_att.pkl', 'image_id')):
+        df = pk.load(open(D + f, 'rb'))
+        I = img_rows(D + ('react/img_svo.pt' if name.startswith('svo') else 'react/img_aro.pt'), df[icol])
+        ok = I >= 0
+        P = encode_all(st[name]['pos'], V); N = encode_all(st[name]['neg'], V)
+        sel = ok.nonzero().squeeze(1)
+        lp = evaluate_ll(Sev, [c[sel] for c in P], I[sel]); ln = evaluate_ll(Sev, [c[sel] for c in N], I[sel])
+        win = (lp > ln).float(); tie = (lp == ln).float()
+        r = {'acc': win.mean().item(), 'ties': tie.mean().item(), 'n': len(sel), 'missing_img': int((~ok).sum())}
+        if name.startswith('aro'):
+            if vg is None:
+                vg = {int(x['image_id']): int(x['coco_id']) for x in json.load(open(D + 'vg/raw/image_data.json')) if x.get('coco_id')}
+            clean = torch.tensor([vg.get(int(k), -1) not in excl for k in df[icol]])[sel]
+            r['acc_clean'] = win[clean].mean().item(); r['n_clean'] = int(clean.sum())
+        res[name] = r; say(name, r)
+    # SVO image choice (std): caption vs positive / negative image
+    df = pk.load(open(D + 'svo-probes/processed/test.pkl', 'rb'))
+    Ip = img_rows(D + 'react/img_svo.pt', df['pos_image_id']); In = img_rows(D + 'react/img_svo.pt', df['neg_image_id'])
+    sel = ((Ip >= 0) & (In >= 0)).nonzero().squeeze(1); C = encode_all(st['svo_test']['pos'], V); C = [c[sel] for c in C]
+    lp, ln = evaluate_ll(Sev, C, Ip[sel]), evaluate_ll(Sev, C, In[sel])
+    res['svo_std'] = {'acc': (lp > ln).float().mean().item(), 'ties': (lp == ln).float().mean().item(), 'n': len(sel)}
+    for kind in ('subj_neg', 'verb_neg', 'obj_neg'):
+        mk = torch.tensor(df[kind].values.astype(bool))[sel]
+        res['svo_std'][kind] = (lp > ln)[mk].float().mean().item()
+    say('svo_std', res['svo_std'])
+    # COCO5k retrieval: t2i by log p(c|i); i2t by PMI log p(c|i) - log mean_bank p(c|i'), bank = 1000 training images
+    if model.arm not in ('blind', 'ctx'):
+        res['coco5k'] = coco5k(model, V, st, Sev, Str, tri, encode_all, say, smoke)
+    return res
+
+
+def coco5k(model, V, st, Sev, Str, tri, encode_all, say, smoke):
+    dev = 'cuda'
+    df = pickle.load(open(D + 'mscoco/processed/validation.pkl', 'rb'))
+    m = torch.load(D + 'react/img_coco_val2017.pt', weights_only=False)
+    img = torch.tensor([int(m[int(k)].item()) for k in df['image_id']])
+    caps, cimg = [], []
+    for i, ss in enumerate(st['coco5k']):
+        for s in ss: caps.append(s); cimg.append(i)
+    if smoke: img = img[:200]; keep = [j for j, c in enumerate(cimg) if c < 200]; caps = [caps[j] for j in keep]; cimg = [cimg[j] for j in keep]
+    C = encode_all(caps, V); cimg = torch.tensor(cimg); nI, nC = len(img), len(caps)
+    def cross(S, rows_, ib=32, cb=512):
+        out = torch.zeros(len(rows_), nC)
+        model.eval()
+        with torch.no_grad():
+            for i in range(0, len(rows_), ib):
+                stt = model.image_state(S, rows_[i:i + ib], dev); stt['T'] = model.tables(stt['phi']); ni = min(ib, len(rows_) - i)
+                for j in range(0, nC, cb):
+                    cap = [c[j:j + cb].to(dev) for c in C]; nc = cap[0].shape[0]
+                    capx = [c.repeat(ni, *([1] * (c.dim() - 1))) for c in cap]
+                    io = torch.arange(ni, device=dev).repeat_interleave(nc)
+                    out[i:i + ni, j:j + nc] = model.loglik(stt, capx, io).reshape(ni, nc).cpu()
+        return out
+    t0 = time.time()
+    L = cross(Sev, img)                                                                                  # [nI, nC]
+    g = torch.Generator().manual_seed(0); bank = tri.unique()[torch.randperm(len(tri.unique()), generator=g)[:200 if smoke else 1000]]
+    Lb = cross(Str, bank); prior = torch.logsumexp(Lb, 0) - math.log(len(bank))
+    pmi = L - prior[None]
+    def recall(S, gt_of_query, axis):
+        # axis 0: t2i (rank images per caption), 1: i2t (rank captions per image)
+        out = {}
+        if axis == 0:
+            rk = (S > S[cimg, torch.arange(nC)][None]).sum(0) + .5 * ((S == S[cimg, torch.arange(nC)][None]).sum(0) - 1)
+        else:
+            gt = torch.full((nI, nC), False); gt[cimg, torch.arange(nC)] = True
+            best_gt = torch.where(gt, S, torch.full_like(S, -1e30)).max(1).values
+            rk = (S > best_gt[:, None]).sum(1).float()
+        for k in (1, 5, 10): out[f'R@{k}'] = (rk < k).float().mean().item() * 100
+        return out
+    r = {'t2i': recall(L, None, 0), 'i2t_pmi': recall(pmi, None, 1), 'i2t_raw': recall(L, None, 1)}
+    r['rsum'] = sum(r['t2i'].values()) + sum(r['i2t_pmi'].values()); r['secs'] = time.time() - t0
+    say('coco5k', r)
+    return r
+
+
+if __name__ == '__main__':
+    main()
