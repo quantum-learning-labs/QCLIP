@@ -19,7 +19,7 @@ for ss in st['train']:
 V = {'n': G.Vocab(cn, 3000), 'm': G.Vocab(cm, 2000), 't': G.Vocab(ct, 2000)}
 def load(run):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d']).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 Sev = G.sites(G.D + 'react/graphs_eval.pt', G.D + 'react/crops_eval.pt')
 mapping = {'svo': torch.load(G.D + 'react/img_svo.pt', weights_only=False), 'aro': torch.load(G.D + 'react/img_aro.pt', weights_only=False)}
 tests = {'svo_swap_full': ('svo-probes/processed/swap_full.pkl', 'pos_image_id', 'svo'), 'aro_rel': ('aro/processed/test_rel.pkl', 'image_id', 'aro'),

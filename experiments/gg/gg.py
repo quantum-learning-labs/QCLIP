@@ -86,9 +86,9 @@ def sites(graph_file, crops_file):
 
 # ---------------------------------------------------------------------------------------------------------------------------- model
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False):
         super().__init__()
-        self.arm, self.d, self.lam = arm, d, lam
+        self.arm, self.d, self.lam, self.noglobal = arm, d, lam, noglobal
         self.enc = nn.Linear(512 + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
         self.sal = nn.Linear(512 + 6, 1); self.null_logit = nn.Parameter(torch.zeros(()))
         self.phi_null = nn.Parameter(F.normalize(torch.randn(d), dim=0))
@@ -116,6 +116,7 @@ class GG(nn.Module):
         phi = torch.cat([self.phi_null.expand(len(idx), 1, -1), phi], 1)
         phi = F.normalize(phi, dim=-1)                                                                   # [I, M, d], M = 2 + NOBJ
         valid = torch.cat([torch.ones(len(idx), 2, dtype=torch.bool, device=dev), mk], 1)
+        if self.noglobal: valid[:, 1] = False                                                            # nouns must ground to boxes (or null)
         sal = torch.cat([self.null_logit.expand(len(idx), 1), self.sal(x).squeeze(-1)], 1)
         logpi = torch.log_softmax(sal.masked_fill(~valid, NEG), -1)
         return dict(phi=phi, valid=valid, logpi=logpi)
@@ -229,7 +230,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
-    ap.add_argument('--nobj', type=int, default=12)
+    ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true')
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
     global NOBJ; NOBJ = a.nobj
@@ -260,7 +261,7 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d).to(dev)
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal).to(dev)
     say('params', sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
 

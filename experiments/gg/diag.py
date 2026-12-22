@@ -16,7 +16,7 @@ for ss in st['train']:
     for s in ss:
         cn.update(s['nouns']); cm.update(w for ms in s['mods'] for w in ms); ct.update(t for _, p, _ in s['frames'] for t in p.split())
 V = {'n': G.Vocab(cn, 3000), 'm': G.Vocab(cm, 2000), 't': G.Vocab(ct, 2000)}
-model = G.GG(V, args['arm'], d=args['d']).to(dev); model.load_state_dict(torch.load(f'{run}/best.pt', map_location=dev)); model.eval()
+model = G.GG(V, args['arm'], d=args['d'], noglobal=args.get('noglobal', False)).to(dev); model.load_state_dict(torch.load(f'{run}/best.pt', map_location=dev)); model.eval()
 Str = G.sites(G.D + 'react/graphs_train.pt', G.D + 'react/crops_train.pt'); Sev = G.sites(G.D + 'react/graphs_eval.pt', G.D + 'react/crops_eval.pt')
 imtr = torch.load(G.D + 'react/img_coco_train2017.pt', weights_only=False)
 va = pickle.load(open(G.D + 'mscoco/processed/tn/val_holdout.pkl', 'rb'))
