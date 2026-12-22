@@ -111,7 +111,7 @@ if part == 'point2':
         r = {'items': len(kp), 'of': len(df), 'coverage': [round(c.float().mean().item(), 3) for c in cov], 'uniform': [round((h[q].float().sum(1) / val.sum(1).clamp(min=1))[cov[q]].mean().item(), 3) for q in (0, 1)], 'clip': sc(cp)}
         print(k, json.dumps(r), flush=True)
         P, N = G.encode_all(st[k]['pos'], V), G.encode_all(st[k]['neg'], V); P = [c[kp] for c in P]; N = [c[kp] for c in N]
-        for run in ['gg_s0', 'gg_e30_s0', 'gg_e30_s1', 'gg_e30d64_s0', 'verb_e30_s0', 'ggp_e30_s0', 'gg_e30ng_s0', 'gg_e30ng_s1', 'ggp_e30ng_s0', 'ggp_e30ng_s1']:
+        for run in sys.argv[2:] or ['gg_s0', 'gg_e30_s0', 'gg_e30_s1', 'gg_e30d64_s0', 'verb_e30_s0', 'ggp_e30_s0', 'gg_e30ng_s0', 'gg_e30ng_s1', 'ggp_e30ng_s0', 'ggp_e30ng_s1']:
             m = load(run); po, ln = [], []
             for i in range(0, len(I), 512):
                 u, inv = torch.unique(I[i:i + 512], return_inverse=True); stt = m.image_state(Sev, u, dev); c = [x[i:i + 512].to(dev) for x in P]
@@ -155,4 +155,4 @@ if part == 'fuse':
         pmi = L - (torch.logsumexp(L, 0) - math.log(NI))[None]   # prior from the 1k pool itself (exploratory)
         out[run] = {'gg': rep(pmi), 'us_per_pair': sec / NI / nC * 1e6, 'fused': {str(w): rep(clipS + w * pmi) for w in (.1, .2, .3, .5, .75, 1., 1.5, 2.)}}
         print(run, json.dumps(out[run]), flush=True)
-json.dump(out, open(f'out/gg/audit2_{part}.json', 'w'), indent=1); print(json.dumps(out)[:6000]); print('DONE')
+json.dump(out, open(f'out/gg/audit2_{part}' + ('_more' if sys.argv[2:] else '') + '.json', 'w'), indent=1); print(json.dumps(out)[:6000]); print('DONE')
