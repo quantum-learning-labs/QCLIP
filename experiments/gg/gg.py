@@ -86,9 +86,9 @@ def sites(graph_file, crops_file):
 
 # ---------------------------------------------------------------------------------------------------------------------------- model
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False):
         super().__init__()
-        self.arm, self.d, self.lam, self.noglobal = arm, d, lam, noglobal
+        self.arm, self.d, self.lam, self.noglobal, self.excl = arm, d, lam, noglobal, excl
         self.enc = nn.Linear(512 + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
         self.sal = nn.Linear(512 + 6, 1); self.null_logit = nn.Parameter(torch.zeros(()))
         self.phi_null = nn.Parameter(F.normalize(torch.randn(d), dim=0))
@@ -119,7 +119,20 @@ class GG(nn.Module):
         if self.noglobal: valid[:, 1] = False                                                            # nouns must ground to boxes (or null)
         sal = torch.cat([self.null_logit.expand(len(idx), 1), self.sal(x).squeeze(-1)], 1)
         logpi = torch.log_softmax(sal.masked_fill(~valid, NEG), -1)
-        return dict(phi=phi, valid=valid, logpi=logpi)
+        st = dict(phi=phi, valid=valid, logpi=logpi)
+        if self.excl: st['lx'] = self.log_excl(torch.cat([gg[:, None, :4], g[:, :, :4]], 1))
+        return st
+
+    @staticmethod
+    def log_excl(g):
+        """co-argument exclusion.  Site a carries the region state |R_a> = uniform superposition over the positions inside its box; two pointers a, b pass the
+        filter with probability 1 - |<R_a|R_b>|^2 = 1 - |A n B|^2 / (|A| |B|)  (swap test on the region registers; parameter-free; same site -> 0).
+        The null site has no region: never excluded.  g [I, 1 + NOBJ, (cx, cy, w, h)] -> log weight [I, M, M], M = 2 + NOBJ."""
+        lo, hi = g[..., :2] - g[..., 2:4] / 2, g[..., :2] + g[..., 2:4] / 2
+        wh = (torch.minimum(hi[:, :, None], hi[:, None]) - torch.maximum(lo[:, :, None], lo[:, None])).clamp(min=0)
+        a = (g[..., 2] * g[..., 3]).clamp(min=1e-8); k = (wh.prod(-1) ** 2 / (a[:, :, None] * a[:, None])).clamp(0, 1)
+        l = torch.where(k > 1 - 1e-4, torch.full_like(k, NEG), torch.log((1 - k).clamp(min=1e-4)))
+        return F.pad(l, (1, 0, 1, 0))
 
     def born_logp(self, phi, nm, null_first=True):
         """[..., M, d] -> [..., M, V] log p(w | site) (Born vocabulary measurement); site 0 = null emits p0 when null_first."""
@@ -153,7 +166,7 @@ class GG(nn.Module):
         T['t'] = torch.log_softmax(lg, -1)
         return T
 
-    def loglik(self, st, cap, img_of, extra=None):
+    def loglik(self, st, cap, img_of, extra=None, return_logZ=False):
         """st: image state (tensors [I, ...]); cap: caption tensors [P, ...]; img_of: [P] image row of each caption -> log p(c | i) [P]."""
         n, m, fr, tok, pl = cap
         P = n.shape[0]; dev = n.device
@@ -209,7 +222,17 @@ class GG(nn.Module):
             E = Et + F.logsigmoid(dl)
         fm = (tok[:, :, 0] >= 0)
         E = torch.where(fm[..., None, None], E, torch.zeros_like(E))
-        # sum-product along the elimination plan
+        if self.excl and self.arm != 'blind':
+            X = torch.where(fm[..., None, None], st['lx'][img_of][:, None], torch.zeros_like(E)); E = E + X
+            U0 = torch.where(pad[..., None], U, st['logpi'][img_of][:, None, :].masked_fill(~st['valid'][img_of][:, None, :], NEG).expand_as(U))
+            logZ = self.sumprod(U0, X, pl)                                                               # log success probability of the pointer filter
+            if return_logZ: return self.sumprod(U, E, pl) - logZ, logZ
+            return self.sumprod(U, E, pl) - logZ
+        return self.sumprod(U, E, pl)
+
+    def sumprod(self, U, E, pl):
+        """exact log-sum over assignments: node factors U [P, K+1, M], frame factors E [P, F+1, M, M], elimination plan pl"""
+        P, _, M = U.shape; dev = U.device
         B = U; ar = torch.arange(K + 1, device=dev)[None]
         done = torch.cat([torch.zeros(P, 1, device=dev), torch.full((P, M - 1), NEG, device=dev)], -1)
         for s_ in range(FF):
@@ -230,7 +253,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
-    ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true')
+    ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true')
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
     global NOBJ; NOBJ = a.nobj
@@ -261,7 +284,7 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal).to(dev)
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl).to(dev)
     say('params', sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
 

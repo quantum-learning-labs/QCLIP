@@ -12,7 +12,7 @@ for ss in st['train']:
 V = {'n': G.Vocab(cn, 3000), 'm': G.Vocab(cm, 2000), 't': G.Vocab(ct, 2000)}
 def load(run):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 out = {}
 if part == 'povm':
     # head = post-selected measurement M_w = c p0 e^b (lam I + (1-lam) d |e><e|); true POVM iff S = sum M_w prop. to I.

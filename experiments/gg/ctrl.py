@@ -135,7 +135,7 @@ for s in sets: M[s]['adp'] = adp_scores(s)
 # ---------------- GG runs (as board.py)
 def load(run):
     a = json.loads(open(f'out/gg/runs/{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False)).to(dev); m.load_state_dict(torch.load(f'out/gg/runs/{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False)).to(dev); m.load_state_dict(torch.load(f'out/gg/runs/{run}/best.pt', map_location=dev)); m.eval(); return m
 @torch.no_grad()
 def cross(m, Sx, rws, C, ib=20, cb=1000):
     nC = len(C[0]); out = torch.zeros(len(rws), nC, device=dev)

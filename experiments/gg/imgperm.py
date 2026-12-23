@@ -16,7 +16,7 @@ tests = {'svo_swap_full': ('svo-probes/processed/swap_full.pkl', 'pos_image_id',
 for run in sys.argv[1:]:
     if os.path.exists(f'{run}/imgperm.json'): continue
     a = json.loads(open(f'{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False)).to(dev); m.load_state_dict(torch.load(f'{run}/best.pt', map_location=dev)); m.eval()
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False)).to(dev); m.load_state_dict(torch.load(f'{run}/best.pt', map_location=dev)); m.eval()
     res = {}
     for k, (f, col, mp) in tests.items():
         df = pickle.load(open(G.D + f, 'rb')); mm = torch.load(G.D + mp, weights_only=False)
