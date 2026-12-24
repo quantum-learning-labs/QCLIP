@@ -24,7 +24,7 @@ def vocab(st):
 
 def load(run, V):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32)))).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32))), names=a.get('names', 'pos')).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 
 def imgmap(f): return {int(k): int(v) for k, v in torch.load(D + 'react/' + f, weights_only=False).items()}
 
@@ -122,7 +122,7 @@ if part == 'text':
             """-> f(I) = per-item score with images I, bank prior per caption"""
             if m is None:
                 T = clip_text(txt); return (lambda I: 100 * (glob[I.to(dev)] * T).sum(-1).cpu()), lme(100 * gb @ T.t()).cpu()
-            C = G.encode_all(st_, V); f = lambda I: ll(m, Sx, C, I, 256 if m.grid else 512)
+            C = G.encode_all(st_, V); f = lambda I: ll(m, Sx, C, I, 128 if m.grid else 512)
             return f, (f(torch.zeros(len(st_), dtype=torch.long)) if blind else lme(cross(m, Bx, bank[:100], C, 2, 100) if m.arm == 'ggp' else cross(m, Bx, bank, C)).cpu())   # ggp: 100 bank images (memory)
         for k, (I, p, n, tp, tn) in IT.items():
             I = torch.tensor(I); fp, bp = score(p, tp); fn, bn = score(n, tn)

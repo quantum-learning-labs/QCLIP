@@ -9,7 +9,7 @@ for ss in st['train']:
 V = {'n': G.Vocab(cn, 3000), 'm': G.Vocab(cm, 2000), 't': G.Vocab(ct, 2000)}
 def load(run):
     a = json.loads(open(f'out/gg/runs/{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False)).to(dev); m.load_state_dict(torch.load(f'out/gg/runs/{run}/best.pt', map_location=dev)); return m.eval()
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), names=a.get('names', 'pos')).to(dev); m.load_state_dict(torch.load(f'out/gg/runs/{run}/best.pt', map_location=dev)); return m.eval()
 Sev = G.sites(D + 'react/graphs_eval.pt', D + 'react/crops_eval.pt'); mp = {int(k): int(v) for k, v in torch.load(D + 'react/img_aro.pt', weights_only=False).items()}
 P = torch.load('out/gg/probe/data.pt', weights_only=False); X, Gm = P['X'].float().to(dev), P['G'].to(dev); XG = torch.cat([X, Gm], 1)
 meta = {int(r['image_id']): (r['width'], r['height']) for r in json.load(open(D + 'vg/raw/image_data.json'))}

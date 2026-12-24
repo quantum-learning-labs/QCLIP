@@ -120,9 +120,13 @@ def box_geom(b):
 
 # ---------------------------------------------------------------------------------------------------------------------------- model
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32, names='pos'):
         super().__init__()
         self.arm, self.d, self.lam, self.noglobal, self.excl = arm, d, lam, noglobal, excl
+        # names='content': two registers.  Words (nouns, modifiers, predicate choice) are measured on the content register only, the role layer on the position register only.  Then blank content gives every site the same
+        # word probabilities, the pointer mass N(a, b) is symmetric and a role swap changes nothing (T1): direction can only come from content found AT a position.
+        self.names = names
+        if grid and names == 'content': self.register_buffer('cell', torch.load('out/gg/grid/cell.pt') if os.path.exists('out/gg/grid/cell.pt') else torch.zeros(196, 128))    # mean patch state at each position
         self.grid, self.topk, fd = grid, topk, 128 if grid else 512                             # grid: '' separate crops | 'det' photo-pass states on detector boxes | 'win' + sliding windows
         if grid == 'win':
             W = windows(); e = torch.arange(14) / 14; ov = lambda lo, hi: (torch.minimum(e + 1 / 14, hi[:, None]) - torch.maximum(e, lo[:, None])).clamp(min=0)
@@ -151,11 +155,17 @@ class GG(nn.Module):
     # site states for a batch of images
     def image_state(self, S, idx, dev):
         f = S['feat'][idx].to(dev).float(); g = S['geom'][idx].to(dev); mk = S['mask'][idx].to(dev)
+        if self.grid and self.names == 'content':   # patch states: position mean removed (so no linear readout of the content predicts the position), unit length; every region = mean of its patches
+            pt = F.normalize(S['grid'][idx].to(dev).float().flatten(1, 2) - self.cell, dim=-1); b = torch.cat([g[..., :2] - g[..., 2:4] / 2, g[..., :2] + g[..., 2:4] / 2], -1); e = torch.arange(14, device=dev) / 14
+            ov = lambda lo, hi: (torch.minimum(e + 1 / 14, hi[..., None]) - torch.maximum(e, lo[..., None])).clamp(min=0) + 1e-6
+            w = (ov(b[..., 1], b[..., 3])[..., :, None] * ov(b[..., 0], b[..., 2])[..., None, :]).flatten(2); f = (w / w.sum(-1, keepdim=True)) @ pt; gl_ = pt.mean(1)
+        elif self.grid == 'win': pt = S['grid'][idx].to(dev).float().flatten(1, 2)
         if self.grid == 'win':                                                                  # a window's state = uniform superposition of the patch states inside it
-            pt = S['grid'][idx].to(dev).float().flatten(1, 2); f = torch.cat([f, torch.einsum('wp,ipd->iwd', self.win_w, pt)], 1); g = torch.cat([g, self.win_g.expand(len(idx), -1, -1)], 1); mk = torch.cat([mk, mk.new_ones(len(idx), len(self.win_g))], 1)
-        gl = S['glob'][idx].to(dev).float(); gg = torch.tensor([.5, .5, 1., 1., 0., 1.], device=dev).expand(len(idx), 6)
+            f = torch.cat([f, torch.einsum('wp,ipd->iwd', self.win_w, pt)], 1); g = torch.cat([g, self.win_g.expand(len(idx), -1, -1)], 1); mk = torch.cat([mk, mk.new_ones(len(idx), len(self.win_g))], 1)
+        gl = gl_ if self.grid and self.names == 'content' else S['glob'][idx].to(dev).float(); gg = torch.tensor([.5, .5, 1., 1., 0., 1.], device=dev).expand(len(idx), 6)
         x = torch.cat([torch.cat([F.normalize(gl, dim=-1), gg], -1)[:, None], torch.cat([F.normalize(f, dim=-1), g], -1)], 1)   # [I,1+NOBJ,518]
-        phi = self.enc(x) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), f.shape[1], -1)], 1)
+        xn = torch.cat([x[..., :-6], torch.zeros_like(x[..., -6:])], -1) if self.names == 'content' else x
+        phi = self.enc(xn) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), f.shape[1], -1)], 1)
         phi = torch.cat([self.phi_null.expand(len(idx), 1, -1), phi], 1)
         phi = F.normalize(phi, dim=-1)                                                                   # [I, M, d], M = 2 + NOBJ
         valid = torch.cat([torch.ones(len(idx), 2, dtype=torch.bool, device=dev), mk], 1)
@@ -273,6 +283,7 @@ class GG(nn.Module):
                 et = self.eta(F.normalize(self.wt(nn_), dim=-1), tok, self.At, self.Ut, self.sgt)       # [P, F+1, K+1]
                 ts = torch.gather(et, 2, fr[..., 0:1].clamp(max=K)); to = torch.gather(et, 2, fr[..., 1:2].clamp(max=K))
                 dl = dl + (ts - to)[..., None]
+            if self.names == 'content': lo = (torch.arange(M, device=dev) >= 2).float(); dl = dl * lo[:, None] * lo[None]     # null and whole photo have no position: no evidence about direction
             E = Et + F.logsigmoid(dl)
         fm = (tok[:, :, 0] >= 0)
         E = torch.where(fm[..., None, None], E, torch.zeros_like(E))
@@ -292,7 +303,7 @@ class GG(nn.Module):
         sa, sb = ix.gather(1, fr[..., 0:1].expand(-1, -1, k)), ix.gather(1, fr[..., 1:2].expand(-1, -1, k))                    # [P, F+1, k] sites of the subject / object noun
         i3, i2 = io[:, None, None, None], io[:, None, None]; tm = (tok >= 0).float(); ba, bb = T['bt'][i3, sa[..., None], tk[:, :, None]], T['bt'][i3, sb[..., None], tk[:, :, None]]   # [P, F+1, k, T]
         lg = (self.lp0_t + self.b_t)[tk][:, :, None, None] + torch.log(self.lam + (1 - self.lam) * self.d * .5 * (ba[:, :, :, None] + bb[:, :, None])) - torch.log(T['zt'][i2, sa][:, :, :, None] + T['zt'][i2, sb][:, :, None])[..., None]
-        e = self.eta((st['chi'] if self.geo else st['phi'])[io], tok); E = (lg * tm[:, :, None, None]).sum(-1) + F.logsigmoid(e.gather(2, sa)[:, :, :, None] - e.gather(2, sb)[:, :, None])
+        e = self.eta((st['chi'] if self.geo else st['phi'])[io], tok); E = (lg * tm[:, :, None, None]).sum(-1) + F.logsigmoid((e.gather(2, sa)[:, :, :, None] - e.gather(2, sb)[:, :, None]) * (((sa >= 2)[:, :, :, None] & (sb >= 2)[:, :, None]) if self.names == 'content' else 1.))
         return self.sumprod(Uk, torch.where(fm[..., None, None], E, torch.zeros_like(E)), pl)
 
     @staticmethod
@@ -328,7 +339,7 @@ def main():
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
     ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true'); ap.add_argument('--geo', action='store_true')
-    ap.add_argument('--grid', default='', choices=['', 'det', 'win']); ap.add_argument('--topk', type=int, default=32)
+    ap.add_argument('--grid', default='', choices=['', 'det', 'win']); ap.add_argument('--topk', type=int, default=32); ap.add_argument('--names', default='pos', choices=['pos', 'content'])
     ap.add_argument('--regions', default='none', choices=['none', 'whole', 'reduced'])      # VG region text: scored on the whole image | on the reduced scene
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
@@ -360,7 +371,7 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk).to(dev); assert not a.grid or (a.arm == 'gg' and not a.excl and a.regions != 'reduced')
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk, names=a.names).to(dev); assert a.names == 'pos' or a.geo; assert not (a.grid and a.names == 'content') or model.cell.abs().sum() > 0; assert not a.grid or (a.arm == 'gg' and not a.excl and a.regions != 'reduced')
     say('params', sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     if a.regions != 'none':

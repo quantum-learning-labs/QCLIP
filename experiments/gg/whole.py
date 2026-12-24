@@ -24,13 +24,24 @@ def iou(t, bx=bx, mk=mk): lo, hi = torch.maximum(t[:, None, :2], bx[..., :2]), t
 if GRID: WIN = (iou(tb(0), bw, mw).max(1), iou(tb(1), bw, mw).max(1)); print('with windows: %.3f' % ((WIN[0][0] >= .5) & (WIN[1][0] >= .5) & (WIN[0][1] != WIN[1][1])).float().mean())
 cap = lambda s, p, o: dict(nouns=[s, o], mods=[[], []], frames=[(0, p, 1)]); Cp = [c.to(dev) for c in G.encode_all([cap(N(r[3]), T(r[2]), N(r[4])) for r in ok], V)]; Cn = [c.to(dev) for c in G.encode_all([cap(N(r[4]), T(r[2]), N(r[3])) for r in ok], V)]; io = inv.to(dev); cl = torch.tensor([r[5] for r in ok]); win = lambda d: ((d > 0).float() + .5 * (d == 0).float()).cpu()
 XG = torch.cat([P['X'].float(), g[:, :5], torch.ones(len(g), 1)], 1); XT = torch.stack([XG[torch.tensor([r[0] for r in ok])], XG[torch.tensor([r[1] for r in ok])]], 1).to(dev); W, Q = {}, {}
-def fix(js, jo, M): e = torch.zeros(len(ok), G.K + 1, M, device=dev); [e[:, k].copy_(torch.full((len(ok), M), NEG, device=dev).scatter(1, (j + 2)[:, None].to(dev), 0.)) for k, j in ((0, js), (1, jo))]; return e
+def LL(m, s, C, io, extra=None):   # in chunks: the untruncated sum needs M x M tables per caption
+    q = 24 if 'TOPK' in os.environ else 1 << 30; return torch.cat([m.loglik(s, [c[j] for c in C], io[j], extra=None if extra is None else extra[j]) for j in torch.arange(len(io), device=dev).split(q)])
+def fix(js, jo, M): e = torch.zeros(len(js), G.K + 1, M, device=dev); [e[:, k].copy_(torch.full((len(js), M), NEG, device=dev).scatter(1, (j + 2)[:, None].to(dev), 0.)) for k, j in ((0, js), (1, jo))]; return e
 for run in runs:
     m = Bo.load(run, V); (_, ja), (_, jb) = WIN if m.grid == 'win' else DET
+    acc = collections.defaultdict(list); J = torch.stack([ja, jb], 1) + 2; order = []
     with torch.no_grad():
-        s = m.image_state(S, torch.arange(len(u)), dev); s['T'] = m.tables(s['phi']); M = s['phi'].shape[1]; W[run + '|free'] = win(m.loglik(s, Cp, io) - m.loglik(s, Cn, io)); W[run + '|forced'] = win(m.loglik(s, Cp, io, extra=fix(ja, jb, M)) - m.loglik(s, Cn, io, extra=fix(jb, ja, M)))
-        e = m.eta(m.role_state(XT), Cp[3][:, :1])[:, 0]; W[run + '|true'] = win(e[:, 0] - e[:, 1]); q = torch.stack([(s['logpi'][io] + s['T']['n'][io, :, Cp[0][:, k]]).masked_fill(~s['valid'][io], NEG).softmax(-1).cpu() for k in (0, 1)], 1); J = torch.stack([ja, jb], 1) + 2
-        Q[run] = dict(right_box=((q.argmax(-1) == J).float().mean(1)[cov]).mean().item(), p_right=q.gather(2, J[..., None]).squeeze(-1)[cov].mean().item(), null=q[..., 0][cov].mean().item(), whole=q[..., 1][cov].mean().item(), contrast=((q[:, 0].gather(1, J[:, :1]) * q[:, 1].gather(1, J[:, 1:]) - q[:, 0].gather(1, J[:, 1:]) * q[:, 1].gather(1, J[:, :1])).abs())[cov].mean().item())
+        for c in torch.arange(len(u)).split(64):                                               # 64 photos at a time: word tables are photos x sites x words
+            s = m.image_state(S, c, dev); s['T'] = m.tables(s['phi']); M = s['phi'].shape[1]; it = ((inv >= c[0]) & (inv <= c[-1])).nonzero().flatten(); g_ = it.to(dev); ic = io[g_] - int(c[0]); order.append(it)
+            cp, cn = [x[g_] for x in Cp], [x[g_] for x in Cn]; f1, f2 = fix(ja[it], jb[it], M), fix(jb[it], ja[it], M)
+            acc['free'].append((LL(m, s, cp, ic) - LL(m, s, cn, ic)).cpu()); acc['forced'].append((LL(m, s, cp, ic, f1) - LL(m, s, cn, ic, f2)).cpu()); e = m.eta(m.role_state(XT[g_]), cp[3][:, :1])[:, 0]; acc['true'].append((e[:, 0] - e[:, 1]).cpu())
+            q = torch.stack([(s['logpi'][ic] + s['T']['n'][ic, :, cp[0][:, k]]).masked_fill(~s['valid'][ic], NEG).softmax(-1).cpu() for k in (0, 1)], 1); Jc = J[it]
+            acc['right_box'].append((q.argmax(-1) == Jc).float().mean(1)); acc['p_right'].append(q.gather(2, Jc[..., None]).squeeze(-1).mean(1)); acc['null'].append(q[..., 0].mean(1)); acc['whole'].append(q[..., 1].mean(1))
+            acc['contrast'].append((q[:, 0].gather(1, Jc[:, :1]) * q[:, 1].gather(1, Jc[:, 1:]) - q[:, 0].gather(1, Jc[:, 1:]) * q[:, 1].gather(1, Jc[:, :1])).abs().squeeze(1))
+    od = torch.cat(order); assert (od.sort().values == torch.arange(len(ok))).all(); acc = {k: torch.empty(len(ok)).index_copy_(0, od, torch.cat(v).float()) for k, v in acc.items()}
+    for k in ('free', 'forced', 'true'): W[f'{run}|{k}'] = win(acc[k])
+    Q[run] = {k: acc[k][cov].mean().item() for k in ('right_box', 'p_right', 'null', 'whole', 'contrast')}
     print(run, {k.split('|')[1]: (round(W[k].mean().item(), 3), round(W[k][cov].mean().item(), 3)) for k in W if k.startswith(run + '|')}, {k: round(v, 3) for k, v in Q[run].items()}, flush=True)
-gl = F.normalize(S['glob'][inv].float(), dim=-1).to(dev); tx = lambda f: Bo.clip_text([f(r) for r in ok]); W['clip|free'] = win((gl * (tx(lambda r: f'a {r[3]} {r[2]} a {r[4]}') - tx(lambda r: f'a {r[4]} {r[2]} a {r[3]}'))).sum(-1)); print('clip', W['clip|free'].mean().item())
+if not GRID:   # CLIP B/32 control: scored once with the crop runs (the photo-pass files hold no B/32 embedding)
+    gl = F.normalize(S['glob'][inv].float(), dim=-1).to(dev); tx = lambda f: Bo.clip_text([f(r) for r in ok]); W['clip|free'] = win((gl * (tx(lambda r: f'a {r[3]} {r[2]} a {r[4]}') - tx(lambda r: f'a {r[4]} {r[2]} a {r[3]}'))).sum(-1)); print('clip', W['clip|free'].mean().item())
 json.dump(dict(W={k: v.tolist() for k, v in W.items()}, Q=Q, img=cl.tolist(), cov=cov.tolist(), pred=[r[2] for r in ok]), open(f"out/gg/probe/whole_{runs[0]}{'_k' + os.environ['TOPK'] if 'TOPK' in os.environ else ''}.json", 'w')); print('WHOLE DONE')
