@@ -18,10 +18,10 @@ class Photos:
     def submit(s, rows): return [s.pool.submit(s.one, int(r)) for r in rows]
     @staticmethod
     def get(fs): return torch.from_numpy(np.stack([f.result() for f in fs]))                      # [B, 448, 448, 3] uint8
-    def stream(s, batches, ahead=4):
-        """yields (batch, photos) in order, decoding `ahead` batches in advance"""
+    def stream(s, batches, ahead=4, rows=None):
+        """yields (batch, photos) in order, decoding `ahead` batches in advance; with rows, a batch indexes into rows"""
         q = collections.deque()
         for b in batches:
-            q.append((b, s.submit(b)))
+            q.append((b, s.submit(b if rows is None else rows[b])))
             if len(q) > ahead: b0, f = q.popleft(); yield b0, s.get(f)
         while q: b0, f = q.popleft(); yield b0, s.get(f)
