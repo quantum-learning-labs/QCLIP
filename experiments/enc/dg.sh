@@ -1,0 +1,1 @@
+cd /cs/research/pplv/comp_bridge/qclip_wt/enc; export PYTHONPATH=. PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2; /cs/research/pplv/comp_bridge/.venv/bin/python experiments/enc/diag_enc.py ../gg/out/gg/runs/gw_e30d64_s0
