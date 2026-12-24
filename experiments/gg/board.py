@@ -24,7 +24,7 @@ def vocab(st):
 
 def load(run, V):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32)))).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 
 def imgmap(f): return {int(k): int(v) for k, v in torch.load(D + 'react/' + f, weights_only=False).items()}
 
@@ -61,6 +61,13 @@ def ll(m, Sx, C, I, bs=512):
         u, inv = torch.unique(I[i:i + bs], return_inverse=True); out.append(m.loglik(m.image_state(Sx, u, dev), [c[i:i + bs].to(dev) for c in C], inv.to(dev)).cpu())
     return torch.cat(out)
 
+_SG = {}
+def site_sets(m):
+    """(eval sites, bank sites) in the form the model reads: separate crops, or photo-pass states"""
+    if not m.grid: return Sev, B
+    if not _SG: _SG['eval'] = G.load_sites('eval', 'win'); _SG['bank'] = torch.load(OUT + 'bank_grid.pt', weights_only=False)
+    return _SG['eval'], _SG['bank']
+
 @torch.no_grad()
 def cross(m, Sx, rows, C, ib=20, cb=1000):
     nC = len(C[0]); out = torch.zeros(len(rows), nC, device=dev)
@@ -95,6 +102,12 @@ if part == 'cache':
     torch.save(dict({k: full[k][rows].clone() for k in ('feat', 'geom', 'mask', 'glob', 'box')}, val_df_rows=vi, val_caps=[(st['val'][k], list(va['captions'].iloc[k]), len(va['captions_diagram'].iloc[k])) for k in vi]), OUT + 'bank.pt')
     print('bank', len(bank), 'val', len(vi), 'overlap', len(set(bank.tolist()) & set(rows[1000:].tolist())), 'DONE')
 
+if part == 'cache_grid':   # the same 1000 + 1000 photos as bank.pt, photo-pass states
+    st = None; ex = set(json.load(open('out/gg/aro_overlap_coco_ids.json'))); im = torch.load(D + 'react/img_coco_train2017.pt', weights_only=False); tr = pickle.load(open(D + 'mscoco/processed/tn/train.pkl', 'rb')); va = pickle.load(open(D + 'mscoco/processed/tn/val_holdout.pkl', 'rb'))
+    u = torch.tensor([int(im[int(i)]) for i in tr['image_id'] if int(i) not in ex and int(i) in im]).unique(); bank = u[torch.randperm(len(u), generator=torch.Generator().manual_seed(0))[:1000]]; vi = [k for k, i in enumerate(va['image_id']) if int(i) not in ex and int(i) in im][:1000]
+    rows = torch.cat([bank, torch.tensor([int(im[int(va['image_id'].iloc[k])]) for k in vi])]); full = G.load_sites('train', 'win'); old = torch.load(OUT + 'bank.pt', weights_only=False); assert old['val_df_rows'] == vi and torch.equal(old['mask'], full['mask'][rows])
+    torch.save({k: full[k][rows].clone() for k in ('feat', 'geom', 'mask', 'glob', 'box', 'grid')}, OUT + 'bank_grid.pt'); print('BANK GRID DONE')
+
 if part in ('text', 'coco'):
     st = pickle.load(open(G.ST, 'rb')); V = vocab(st); Sev = G.sites(D + 'react/graphs_eval.pt', D + 'react/crops_eval.pt'); B = torch.load(OUT + 'bank.pt', weights_only=False); bank = torch.arange(1000)
 
@@ -104,12 +117,13 @@ if part == 'text':
     for run in args:
         if os.path.exists(f'{OUT}text2_{run}.pt'): print('have', run); continue
         t0 = time.time(); res = {}; m = None if run == 'clip' else load(run, V); blind = m is not None and m.arm == 'blind'
+        Sx, Bx = (Sev, B) if m is None or blind else site_sets(m)
         def score(st_, txt):
             """-> f(I) = per-item score with images I, bank prior per caption"""
             if m is None:
                 T = clip_text(txt); return (lambda I: 100 * (glob[I.to(dev)] * T).sum(-1).cpu()), lme(100 * gb @ T.t()).cpu()
-            C = G.encode_all(st_, V); f = lambda I: ll(m, Sev, C, I)
-            return f, (f(torch.zeros(len(st_), dtype=torch.long)) if blind else lme(cross(m, B, bank[:100], C, 2, 100) if m.arm == 'ggp' else cross(m, B, bank, C)).cpu())   # ggp: 100 bank images (memory)
+            C = G.encode_all(st_, V); f = lambda I: ll(m, Sx, C, I, 256 if m.grid else 512)
+            return f, (f(torch.zeros(len(st_), dtype=torch.long)) if blind else lme(cross(m, Bx, bank[:100], C, 2, 100) if m.arm == 'ggp' else cross(m, Bx, bank, C)).cpu())   # ggp: 100 bank images (memory)
         for k, (I, p, n, tp, tn) in IT.items():
             I = torch.tensor(I); fp, bp = score(p, tp); fn, bn = score(n, tn)
             o = [I if blind else derange(I, s) for s in range(1 if blind else 3)]
@@ -150,7 +164,7 @@ if part == 'coco':
     for run in args:
         t0 = time.time(); m = load(run, V); q = {}
         for s, (Sx, rows, (cs, tx, ci)) in sets.items():
-            C = G.encode_all(cs, V); L = cross(m, Sx, rows, C); q[s] = (L, L - lme(cross(m, B, bank, C))[None])
+            C = G.encode_all(cs, V); Se, Bx = site_sets(m); L = cross(m, Bx if s == 'val' else Se, rows, C); q[s] = (L, L - lme(cross(m, Bx, bank, C))[None])
         w_ = (0, .1, .2, .3, .5, .75, 1., 1.5, 2., 3.); fv = {w: rec(cv_ + w * q['val'][1], sets['val'][2][2])['rsum'] for w in w_}; w = max(fv, key=fv.get); c = sets['test'][2][2]
         out[run] = dict(alone=rec(q['test'][0], c, q['test'][1]), alone_pmi=rec(q['test'][1], c), fused=rec(ct_ + w * q['test'][1], c), w=w, val_fused=fv[w], secs=round(time.time() - t0))
         print(run, json.dumps(out[run]), flush=True); json.dump(out, open(f'{OUT}coco_{args[0]}.json', 'w'), indent=1)

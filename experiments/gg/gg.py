@@ -12,7 +12,7 @@ rank-r terms; Prop A2/A3). The sum over assignments is exact (sum-product on the
 Arms: gg | blind (sites = the nouns' own word embeddings: text-only prior) | verb (no role layer; direction inside the token softmax, A1) |
       bil (antisymmetric bilinear role term instead of potentials, A3) | ctx (nouns also conditioned on the frame's predicate tokens, B1).
   PYTHONPATH=. python experiments/gg/gg.py --arm gg --seed 0 --out out/gg/runs/gg_s0"""
-import argparse, json, math, os, pickle, random, sys, time, collections
+import argparse, glob, json, math, os, pickle, random, sys, time, collections
 import torch, torch.nn as nn, torch.nn.functional as F
 
 V2 = '2' if os.environ.get('GG_STRUCT') == '2' else ''      # parses v2: "on the LEFT side of" keeps left / right in the predicate
@@ -85,13 +85,50 @@ def sites(graph_file, crops_file):
     return dict(feat=feat, geom=geom, mask=mask, glob=G['glob'].to(torch.float16), key=G['key'], box=boxes)
 
 
+def windows(scales=(.7, .4, .22), shapes=(.4, 1., 2.5), stride=.5):
+    """detector-free sites: sliding windows (x0, y0, x1, y1) in image fractions, half-overlapping, 3 sizes x 3 shapes = 291"""
+    o = set()
+    for s in scales:
+        for a in shapes:
+            w, h = min(s * math.sqrt(a), 1.), min(s / math.sqrt(a), 1.); nx, ny = (max(1, math.ceil((1 - z) / (z * stride) - 1e-9) + 1) for z in (w, h))
+            o |= {(x, y, x + w, y + h) for x in (i * (1 - w) / max(nx - 1, 1) for i in range(nx)) for y in (i * (1 - h) / max(ny - 1, 1) for i in range(ny))}
+    return torch.tensor(sorted(o))
+
+
+def grid_sites(split):
+    """sites from one pass over the photo (gridfeat.py): patch states [I, 14, 14, 128] + detector-box states; geometry as fractions of the image size."""
+    G = torch.load(D + f'react/graphs_{split}.pt', map_location='cpu', weights_only=False); st, sc, bx = G['obj_start'], G['obj_score'], G['obj_box']; I = len(st) - 1; wh = torch.load(f'out/gg/grid/size_{split}.pt').float()
+    n = (st[1:] - st[:-1]).tolist(); geom = torch.zeros(I, NOBJ, 6); mask = torch.zeros(I, NOBJ, dtype=torch.bool); boxes = torch.zeros(I, NOBJ, 4)
+    for r_ in range(I):
+        if not n[r_]: continue
+        a, b = int(st[r_]), int(st[r_ + 1]); o = torch.argsort(sc[a:b], descending=True)[:NOBJ]; k = len(o); boxes[r_, :k] = (bx[a:b][o] / wh[r_].repeat(2)).clamp(0, 1); mask[r_, :k] = True; geom[r_, :k, 5] = sc[a:b][o]
+    geom[..., :5] = box_geom(boxes); geom[~mask] = 0; P = [torch.load(p) for p in sorted(glob.glob(f'out/gg/grid/{split}_*of*.pt'))]; rows = torch.cat([p['rows'] for p in P]); assert (rows.sort().values == torch.arange(I)).all()
+    S = dict(geom=geom, mask=mask, box=boxes, key=G['key'])
+    for k in ('grid', 'box', 'glob'):
+        t = torch.empty(I, *P[0][k].shape[1:], dtype=torch.float16)
+        for p in P: t[p['rows']] = p[k]
+        S['feat' if k == 'box' else k] = t
+    return S
+
+
+def load_sites(split, grid=''): return grid_sites(split) if grid else sites(D + f'react/graphs_{split}.pt', D + f'react/crops_{split}.pt')
+
+
+def box_geom(b):
+    w = (b[..., 2:] - b[..., :2]).clamp(min=1e-3); return torch.cat([(b[..., :2] + b[..., 2:]) / 2, w, w.prod(-1, keepdim=True).log()], -1)
+
+
 # ---------------------------------------------------------------------------------------------------------------------------- model
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32):
         super().__init__()
         self.arm, self.d, self.lam, self.noglobal, self.excl = arm, d, lam, noglobal, excl
-        self.enc = nn.Linear(512 + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
-        self.sal = nn.Linear(512 + 6, 1); self.null_logit = nn.Parameter(torch.zeros(()))
+        self.grid, self.topk, fd = grid, topk, 128 if grid else 512                             # grid: '' separate crops | 'det' photo-pass states on detector boxes | 'win' + sliding windows
+        if grid == 'win':
+            W = windows(); e = torch.arange(14) / 14; ov = lambda lo, hi: (torch.minimum(e + 1 / 14, hi[:, None]) - torch.maximum(e, lo[:, None])).clamp(min=0)
+            w = (ov(W[:, 1], W[:, 3])[:, :, None] * ov(W[:, 0], W[:, 2])[:, None]).flatten(1); self.register_buffer('win_w', w / w.sum(-1, keepdim=True)); self.register_buffer('win_box', W); self.register_buffer('win_g', torch.cat([box_geom(W), torch.zeros(len(W), 1)], -1))
+        self.enc = nn.Linear(fd + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
+        self.sal = nn.Linear(fd + 6, 1); self.null_logit = nn.Parameter(torch.zeros(()))
         self.phi_null = nn.Parameter(F.normalize(torch.randn(d), dim=0))
         for nm, v in (('n', V['n']), ('m', V['m']), ('t', V['t'])):
             self.register_buffer(f'lp0_{nm}', v.logp0.clone())
@@ -114,9 +151,11 @@ class GG(nn.Module):
     # site states for a batch of images
     def image_state(self, S, idx, dev):
         f = S['feat'][idx].to(dev).float(); g = S['geom'][idx].to(dev); mk = S['mask'][idx].to(dev)
+        if self.grid == 'win':                                                                  # a window's state = uniform superposition of the patch states inside it
+            pt = S['grid'][idx].to(dev).float().flatten(1, 2); f = torch.cat([f, torch.einsum('wp,ipd->iwd', self.win_w, pt)], 1); g = torch.cat([g, self.win_g.expand(len(idx), -1, -1)], 1); mk = torch.cat([mk, mk.new_ones(len(idx), len(self.win_g))], 1)
         gl = S['glob'][idx].to(dev).float(); gg = torch.tensor([.5, .5, 1., 1., 0., 1.], device=dev).expand(len(idx), 6)
         x = torch.cat([torch.cat([F.normalize(gl, dim=-1), gg], -1)[:, None], torch.cat([F.normalize(f, dim=-1), g], -1)], 1)   # [I,1+NOBJ,518]
-        phi = self.enc(x) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), NOBJ, -1)], 1)
+        phi = self.enc(x) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), f.shape[1], -1)], 1)
         phi = torch.cat([self.phi_null.expand(len(idx), 1, -1), phi], 1)
         phi = F.normalize(phi, dim=-1)                                                                   # [I, M, d], M = 2 + NOBJ
         valid = torch.cat([torch.ones(len(idx), 2, dtype=torch.bool, device=dev), mk], 1)
@@ -131,7 +170,7 @@ class GG(nn.Module):
     def role_state(self, x):
         """site inputs [..., 518] -> role-register state: from the box (cx, cy, w, h, log area) if geo, else the shared site state of an object"""
         if not self.geo: return F.normalize(self.enc(x) + self.kind[0], dim=-1)
-        g = x[..., 512:517]; return F.normalize(self.genc(torch.cat([g[..., :4] * 2 - 1, g[..., 4:].clamp(min=-9) / 3], -1)), dim=-1)
+        g = x[..., -6:-1]; return F.normalize(self.genc(torch.cat([g[..., :4] * 2 - 1, g[..., 4:].clamp(min=-9) / 3], -1)), dim=-1)
 
     @staticmethod
     def log_excl(g):
@@ -167,6 +206,8 @@ class GG(nn.Module):
         (symmetric pair head; arm verb: direction-aware token softmax)."""
         T = {'n': self.born_logp(phi, 'n', null_first), 'm': self.born_logp(phi, 'm', null_first)}
         born = (phi @ F.normalize(self.E_t, dim=-1).t()).pow(2)
+        if self.grid == 'win':   # pair head without the M x M x V table: the normaliser is linear in the two sites, sum_t w_t (lam + (1 - lam) d (b_a + b_b) / 2)
+            w = (self.lp0_t + self.b_t).exp(); T['bt'], T['zt'] = born, self.lam * w.sum() / 2 + (1 - self.lam) * self.d * .5 * (born @ w); return T
         pair = .5 * (born[:, :, None] + born[:, None, :])
         lg = self.lp0_t + self.b_t + torch.log(self.lam + (1 - self.lam) * self.d * pair)
         if self.arm == 'verb':
@@ -213,6 +254,7 @@ class GG(nn.Module):
         if extra is not None: U = U + extra                                                             # (diagnostics: d logp / d extra = site posterior)
         pad = (n < 0)
         U = torch.where(pad[..., None], torch.cat([torch.zeros(P, K + 1, 1, device=dev), torch.full((P, K + 1, M - 1), NEG, device=dev)], -1), U)
+        if self.grid == 'win': return self.sum_topk(U, T, st, io, fr, tok, tk, pl)
         # frame factors E [P, F+1, M, M] (subject site, object site)
         Tt = T['t'].permute(0, 3, 1, 2)                                                                   # [I, Vt, M, M]
         Et = (Tt[io[:, None, None], tk] * (tok >= 0).float()[..., None, None]).sum(2)                    # [P, F+1, M, M]
@@ -241,6 +283,17 @@ class GG(nn.Module):
             if return_logZ: return self.sumprod(U, E, pl) - logZ, logZ
             return self.sumprod(U, E, pl) - logZ
         return self.sumprod(U, E, pl)
+
+    def sum_topk(self, U, T, st, io, fr, tok, tk, pl):
+        """the same sum over assignments with every framed noun restricted to its k best sites (a lower bound of log p(c|i); exact at k = M); nouns without a frame are summed over all sites."""
+        P, N, M = U.shape; k = min(self.topk, M); fm = tok[:, :, 0] >= 0; ar = torch.arange(P, device=U.device)
+        Uk, ix = U.topk(k, -1); hit = torch.zeros(P, N, dtype=torch.long, device=U.device).scatter_add_(1, fr.flatten(1), fm[..., None].expand(-1, -1, 2).long().flatten(1)) > 0
+        Uk = torch.where(hit[..., None], Uk, torch.cat([torch.logsumexp(U, -1, keepdim=True), torch.full((P, N, k - 1), NEG, device=U.device)], -1))
+        sa, sb = ix.gather(1, fr[..., 0:1].expand(-1, -1, k)), ix.gather(1, fr[..., 1:2].expand(-1, -1, k))                    # [P, F+1, k] sites of the subject / object noun
+        i3, i2 = io[:, None, None, None], io[:, None, None]; tm = (tok >= 0).float(); ba, bb = T['bt'][i3, sa[..., None], tk[:, :, None]], T['bt'][i3, sb[..., None], tk[:, :, None]]   # [P, F+1, k, T]
+        lg = (self.lp0_t + self.b_t)[tk][:, :, None, None] + torch.log(self.lam + (1 - self.lam) * self.d * .5 * (ba[:, :, :, None] + bb[:, :, None])) - torch.log(T['zt'][i2, sa][:, :, :, None] + T['zt'][i2, sb][:, :, None])[..., None]
+        e = self.eta((st['chi'] if self.geo else st['phi'])[io], tok); E = (lg * tm[:, :, None, None]).sum(-1) + F.logsigmoid(e.gather(2, sa)[:, :, :, None] - e.gather(2, sb)[:, :, None])
+        return self.sumprod(Uk, torch.where(fm[..., None, None], E, torch.zeros_like(E)), pl)
 
     @staticmethod
     def region_logw(box, R):
@@ -275,6 +328,7 @@ def main():
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
     ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true'); ap.add_argument('--geo', action='store_true')
+    ap.add_argument('--grid', default='', choices=['', 'det', 'win']); ap.add_argument('--topk', type=int, default=32)
     ap.add_argument('--regions', default='none', choices=['none', 'whole', 'reduced'])      # VG region text: scored on the whole image | on the reduced scene
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
@@ -294,7 +348,7 @@ def main():
             cn.update(s['nouns']); cm.update(w for ms in s['mods'] for w in ms); ct.update(t for _, p, _ in s['frames'] for t in p.split())
     V = {'n': Vocab(cn, 3000), 'm': Vocab(cm, 2000), 't': Vocab(ct, 2000)}
     # images
-    Str = sites(D + 'react/graphs_train.pt', D + 'react/crops_train.pt'); Sev = sites(D + 'react/graphs_eval.pt', D + 'react/crops_eval.pt')
+    Str, Sev = load_sites('train', a.grid), load_sites('eval', a.grid)
     imtr = torch.load(D + 'react/img_coco_train2017.pt', weights_only=False)
     def rows(df, ss, keep_excl=False):
         caps, img = [], []
@@ -306,7 +360,7 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo).to(dev)
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk).to(dev); assert not a.grid or (a.arm == 'gg' and not a.excl and a.regions != 'reduced')
     say('params', sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     if a.regions != 'none':
@@ -354,7 +408,11 @@ def main():
         groups = collections.defaultdict(list)
         for ci, ii in enumerate(tri.tolist()): groups[ii].append(ci)
         groups = [torch.tensor(v) for v in groups.values()]; nimg = len(groups); step = 0; t0 = time.time()
-        for ep in range(a.epochs):
+        ep0 = 0; last = f'{a.out}/last.pt'
+        if a.grid and os.path.exists(last):   # continue after an interruption (pool machines switch to Windows): model, optimiser and best epoch; every epoch has its own seed, so the photo order is the same
+            q = torch.load(last, map_location=dev); model.load_state_dict(q['model']); opt.load_state_dict(q['opt']); ep0, best, bestep, step = q['ep'] + 1, q['best'], q['bestep'], q['step']; say(f'RESUMED at epoch {ep0}')
+        for ep in range(ep0, a.epochs):
+            if a.grid: torch.manual_seed(1000 * (a.seed + 1) + ep)
             perm = torch.randperm(nimg)
             for i in range(0, nimg, a.bs):
                 j = torch.cat([groups[g] for g in perm[i:i + a.bs].tolist()])
@@ -371,6 +429,7 @@ def main():
             vrole = swap_acc(vr, vac, vai, Str); vmod = swap_acc(vm, vac, vai, Str)
             say(f'EPOCH {ep} val_ll {vll:.4f} val_role_swap {vrole:.4f} val_mod_swap {vmod:.4f} ({len(vr)}/{len(vm)} pairs) {time.time() - t0:.0f}s')
             if vll > best: best, bestep = vll, ep; torch.save(model.state_dict(), f'{a.out}/best.pt')
+            if a.grid: torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), ep=ep, best=best, bestep=bestep, step=step), last + '.tmp'); os.replace(last + '.tmp', last)
         say(f'best epoch {bestep} val_ll {best:.4f}')
     model.load_state_dict(torch.load(f'{a.out}/best.pt', map_location=dev))
     res = {'arm': a.arm, 'seed': a.seed, 'best_epoch': bestep, 'val_ll': best,
