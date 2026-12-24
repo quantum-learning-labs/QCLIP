@@ -166,8 +166,9 @@ class GG(nn.Module):
         T['t'] = torch.log_softmax(lg, -1)
         return T
 
-    def loglik(self, st, cap, img_of, extra=None, return_logZ=False):
-        """st: image state (tensors [I, ...]); cap: caption tensors [P, ...]; img_of: [P] image row of each caption -> log p(c | i) [P]."""
+    def loglik(self, st, cap, img_of, extra=None, return_logZ=False, lw=None):
+        """st: image state (tensors [I, ...]); cap: caption tensors [P, ...]; img_of: [P] image row of each caption -> log p(c | i) [P].
+        lw [P, M]: log probability that each site survives the partial trace onto the caption's region (region_logw); None = whole image."""
         n, m, fr, tok, pl = cap
         P = n.shape[0]; dev = n.device
         nn_, mm_, tk = n.clamp(min=0), m.clamp(min=0), tok.clamp(min=0)
@@ -177,10 +178,11 @@ class GG(nn.Module):
             U = torch.where(eye, (self.lp0_n[nn_] * (n >= 0))[..., None], torch.full((P, M, M), NEG, device=dev))
             T = self.tables(phi, null_first=False); io = torch.arange(P, device=dev)
         else:
-            phi = st['phi'][img_of]; M = phi.shape[1]
+            phi = st['phi'][img_of]; M = phi.shape[1]; lpi = st['logpi'][img_of]
+            if lw is not None: lpi = torch.log_softmax((lpi + lw).masked_fill(~st['valid'][img_of], NEG), -1)
             T = st['T'] if 'T' in st else self.tables(st['phi']); io = img_of
             Tn = T['n'].permute(0, 2, 1)                                                                  # [I, Vn, M]
-            U = st['logpi'][img_of][:, None, :] + Tn[io[:, None], nn_]                                    # [P, K+1, M]
+            U = lpi[:, None, :] + Tn[io[:, None], nn_]                                    # [P, K+1, M]
             if self.arm == 'ctx':   # nouns of frames also see the frame's predicate tokens (text side channel)
                 c = (self.ct[tk] * (tok >= 0).float()[..., None]).sum(2)                                   # [P, F+1, 16]
                 ctxk = torch.zeros(P, K + 1, 16, device=dev)
@@ -224,11 +226,20 @@ class GG(nn.Module):
         E = torch.where(fm[..., None, None], E, torch.zeros_like(E))
         if self.excl and self.arm != 'blind':
             X = torch.where(fm[..., None, None], st['lx'][img_of][:, None], torch.zeros_like(E)); E = E + X
-            U0 = torch.where(pad[..., None], U, st['logpi'][img_of][:, None, :].masked_fill(~st['valid'][img_of][:, None, :], NEG).expand_as(U))
+            U0 = torch.where(pad[..., None], U, lpi[:, None, :].masked_fill(~st['valid'][img_of][:, None, :], NEG).expand_as(U))
             logZ = self.sumprod(U0, X, pl)                                                               # log success probability of the pointer filter
             if return_logZ: return self.sumprod(U, E, pl) - logZ, logZ
             return self.sumprod(U, E, pl) - logZ
         return self.sumprod(U, E, pl)
+
+    @staticmethod
+    def region_logw(box, R):
+        """reduced scene.  Site j carries its region state |A_j>; projecting the position register on region R keeps it with probability <A_j|P_R|A_j> = |A_j n R| / |A_j|.
+        The whole-picture site keeps |R|, the null site (no region) is unaffected.  box [P, NOBJ, 4], R [P, 4], image fractions -> log weights [P, 2 + NOBJ]"""
+        A = torch.cat([torch.tensor([0., 0., 1., 1.], device=box.device).expand(len(box), 1, 4), box.clamp(0, 1)], 1)
+        wh = (torch.minimum(A[..., 2:], R[:, None, 2:]) - torch.maximum(A[..., :2], R[:, None, :2])).clamp(min=0)
+        w = wh.prod(-1) / (A[..., 2:] - A[..., :2]).clamp(min=1e-6).prod(-1); w = w.clamp(0, 1)
+        return F.pad(torch.where(w < 1e-3, torch.full_like(w, NEG), torch.log(w.clamp(min=1e-3))), (1, 0))
 
     def sumprod(self, U, E, pl):
         """exact log-sum over assignments: node factors U [P, K+1, M], frame factors E [P, F+1, M, M], elimination plan pl"""
@@ -254,6 +265,7 @@ def main():
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
     ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true')
+    ap.add_argument('--regions', default='none', choices=['none', 'whole', 'reduced'])      # VG region text: scored on the whole image | on the reduced scene
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
     global NOBJ; NOBJ = a.nobj
@@ -287,6 +299,13 @@ def main():
     model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl).to(dev)
     say('params', sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+    if a.regions != 'none':
+        rg = pickle.load(open('out/gg/reg/regions.pkl', 'rb'))
+        if a.smoke: rg = [x for x in rg if x[0] in set(tri.tolist())]
+        RC = encode_all([x[1] for x in rg], V); RB = torch.tensor([x[2] for x in rg]); wh = torch.load('out/gg/reg/imsize.pt', weights_only=False)     # [I, 2] pixel sizes
+        SB = Str['box'] / wh[:, None].repeat(1, 1, 2).clamp(min=1); rgroups = collections.defaultdict(list)
+        for ci, x in enumerate(rg): rgroups[x[0]].append(ci)
+        say(f'region captions {len(rg)} on {len(rgroups)} images, scored on the ' + ('whole image' if a.regions == 'whole' else 'reduced scene'))
 
     def batch_ll(S, cap, img, grad):
         u, inv = torch.unique(img, return_inverse=True)
@@ -329,8 +348,13 @@ def main():
             perm = torch.randperm(nimg)
             for i in range(0, nimg, a.bs):
                 j = torch.cat([groups[g] for g in perm[i:i + a.bs].tolist()])
-                ll = batch_ll(Str, [c[j] for c in TR], tri[j], True)
-                loss = -ll.mean()
+                if a.regions == 'none': loss = -batch_ll(Str, [c[j] for c in TR], tri[j], True).mean()
+                else:
+                    u, inv = torch.unique(tri[j], return_inverse=True); stt = model.image_state(Str, u, dev); stt['T'] = model.tables(stt['phi']); pos = {v: q for q, v in enumerate(u.tolist())}
+                    loss = -model.loglik(stt, [c[j].to(dev) for c in TR], inv.to(dev)).mean(); k = [z for v in u.tolist() for z in rgroups.get(v, ())]
+                    if k:
+                        kt = torch.tensor(k); im = torch.tensor([rg[z][0] for z in k]); lw = GG.region_logw(SB[im].to(dev), RB[kt].to(dev)) if a.regions == 'reduced' else None
+                        loss = loss - model.loglik(stt, [c[kt].to(dev) for c in RC], torch.tensor([pos[int(v)] for v in im], device=dev), lw=lw).mean()
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 5.); opt.step(); step += 1
                 if step % 200 == 0: say(f'ep {ep} step {step} loss {loss.item():.3f} {time.time() - t0:.0f}s')
             vll = evaluate_ll(Str, VA, vai).mean().item()

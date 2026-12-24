@@ -80,7 +80,7 @@ for test, f in (('aro_rel', 'test_rel'), ('aro_att', 'test_att')):
         with torch.no_grad(): LS = sum(m(XS) for m in atts) / 3; LT = sum(m(XT) for m in atts) / 3
         g1, g2 = LS[ar, :, a1], LS[ar, :, a2]; dT_sup = (LT[ar, 0, a1] + LT[ar, 1, a2] - LT[ar, 0, a2] - LT[ar, 1, a1]).cpu()
     R = collections.OrderedDict()
-    for run in ['gg_e30_s0', 'gg_e30_s1', 'gg_e30_s2', 'gg_e30_s3', 'gg_e30d64_s0', 'gg_e30d64_s1', 'gg_e30ng_s0', 'gg_e30ng_s1']:
+    for run in sys.argv[1:] or ['gg_e30_s0', 'gg_e30_s1', 'gg_e30_s2', 'gg_e30_s3', 'gg_e30d64_s0', 'gg_e30d64_s1', 'gg_e30ng_s0', 'gg_e30ng_s1']:
         m = load(run); acc = collections.defaultdict(list); 
         with torch.no_grad():
             for q in torch.arange(len(k)).split(256):
@@ -109,4 +109,4 @@ for test, f in (('aro_rel', 'test_rel'), ('aro_att', 'test_att')):
                 exact_sup=round(S_(dT_sup[c]).mean().item(), 3), **{n_: round(Z[n_][c].mean().item(), 3) for n_ in ('contrast', 'same_site', 'right_pair', 'transposed_pair')})
         R[run] = r_; print(run, json.dumps(r_), flush=True); del m
     out[test] = R
-json.dump(out, open('out/gg/probe/fact.json', 'w'), indent=1); print('DONE')
+json.dump(out, open('out/gg/probe/fact' + ('_reg' if sys.argv[1:] else '') + '.json', 'w'), indent=1); print('DONE')

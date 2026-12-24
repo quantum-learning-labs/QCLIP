@@ -38,13 +38,13 @@ class Pot(nn.Module):
         if s.k == 'geom': x = torch.cat([x[..., :512] * 0, x[..., 512:]], -1)
         return (s.h(x) * s.p(p)[:, None]).sum(-1)
 T_ = lambda q, f: torch.tensor([f(r) for r in q], device=dev); a, b, p = T_(tr, lambda r: r[0]), T_(tr, lambda r: r[1]), T_(tr, lambda r: PV.get(r[2], 0)); A, B, Pp = T_(te, lambda r: r[0]), T_(te, lambda r: r[1]), T_(te, lambda r: PV[r[2]])
-XT = torch.stack([XG[A], XG[B]], 1); cl = torch.tensor([r[5] for r in te]); res = {}
+XT = torch.stack([XG[A], XG[B]], 1); cl = torch.tensor([r[5] for r in te]); res = {}; W_ = {'img': cl[known].tolist()}
 def rep(n, d):
     w = ((d > 0).float() + .5 * (d == 0).float()).cpu(); r = {}
     for sn, m in (('all', known), ('geometric', known & sp), ('other', known & ~sp)):
         u, inv = torch.unique(cl[m], return_inverse=True); s = torch.zeros(len(u)).index_add_(0, inv, w[m]); c = torch.zeros(len(u)).index_add_(0, inv, torch.ones(int(m.sum())))
         q = torch.randint(len(u), (1000, len(u)), generator=torch.Generator().manual_seed(0)); bt = (s[q].sum(1) / c[q].sum(1)).sort().values; r[sn] = [round(w[m].mean().item(), 3), round(bt[25].item(), 3), round(bt[975].item(), 3), int(m.sum())]
-    res[n] = r; print(n, r, flush=True)
+    res[n] = r; W_[n] = w[known].tolist(); print(n, r, flush=True)
 for k in ('full', 'crop', 'geom'):
     torch.manual_seed(0); m = Pot(k).to(dev); o = torch.optim.AdamW(m.parameters(), 1e-3, weight_decay=1e-4)
     for e in range(4):
@@ -54,4 +54,4 @@ for k in ('full', 'crop', 'geom'):
 for run in sys.argv[1:] or ['gg_e30_s0', 'gg_e30_s1', 'gg_e30_s2', 'gg_e30_s3', 'gg_e30d64_s0', 'gg_e30d64_s1', 'gg_e30ng_s0', 'gg_e30ng_s1', 'ggp_e30_s0', 'ggp_e30_s1', 'ggp_e30d64_s0', 'ggp_e30d64_s1', 'ggp_e30ng_s0', 'ggp_e30ng_s1']:
     m = load(run)
     with torch.no_grad(): e = m.eta(F.normalize(m.enc(XT) + m.kind[0], dim=-1), tk[:, None])[:, 0]; rep(run, e[:, 0] - e[:, 1])
-json.dump(res, open('out/gg/probe/balanced' + ('_' + sys.argv[1] if sys.argv[1:] else '') + '.json', 'w'), indent=1); print('DONE')
+json.dump(res, open('out/gg/probe/balanced' + ('_' + sys.argv[1] if sys.argv[1:] else '') + '.json', 'w'), indent=1); json.dump(W_, open('out/gg/probe/balanced_items' + ('_' + sys.argv[1] if sys.argv[1:] else '') + '.json', 'w')); print('DONE')

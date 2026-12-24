@@ -8,6 +8,7 @@ images; PMI margin = raw margin minus the margin of log mean_bank p(c|i'); equal
 calibration, and all fusion/calibration weights are picked on val-holdout rsum."""
 import sys, os, json, pickle, collections, math, time, random, torch
 import torch.nn.functional as F
+# text2_*.pt / summary2.json: SugarCrepe and Winoground diagrams put into caption order (the text_*.pt files before 2026-12-24 read them reversed)
 sys.path.insert(0, os.path.dirname(__file__))
 import gg as G, structure as S
 D = G.D; OUT = 'out/gg/board/'; R = 'out/gg/runs/'; dev = 'cuda'; os.makedirs(OUT, exist_ok=True)
@@ -37,14 +38,14 @@ def items(st):
         df = pickle.load(open(D + f, 'rb')); out[k] = ([mp[int(x)] for x in df[col]], st[k]['pos'], st[k]['neg'], list(df[a]), list(df[b]))
     for t in TEXT[3:]:
         df = pickle.load(open(D + f'sugarcrepe/processed/{t[3:]}.pkl', 'rb'))
-        out[t] = ([coco[int(x.split('.')[0])] for x in df['filename']], [S.struct(d) for d in df['caption_diagram']], [S.struct(d) for d in df['negative_caption_diagram']],
+        out[t] = ([coco[int(x.split('.')[0])] for x in df['filename']], [S.struct(S.forward(d, c)) for d, c in zip(df['caption_diagram'], df['caption'])], [S.struct(S.forward(d, c)) for d, c in zip(df['negative_caption_diagram'], df['negative_caption'])],
                   list(df['caption']), list(df['negative_caption']))
     return out
 
 def wino(st):
     S.set_lemmas(json.load(open('out/gg/lemmas.json'))); df = pickle.load(open(D + 'winoground/processed/test.pkl', 'rb')); m = imgmap('img_winoground.pt')
-    return dict(i0=[m[int(x)] for x in df['image_0']], i1=[m[int(x)] for x in df['image_1']], s0=[S.struct(d) for d in df['caption_0_diagram']],
-                s1=[S.struct(d) for d in df['caption_1_diagram']], t0=list(df['caption_0']), t1=list(df['caption_1']))
+    return dict(i0=[m[int(x)] for x in df['image_0']], i1=[m[int(x)] for x in df['image_1']], s0=[S.struct(S.forward(d, c)) for d, c in zip(df['caption_0_diagram'], df['caption_0'])],
+                s1=[S.struct(S.forward(d, c)) for d, c in zip(df['caption_1_diagram'], df['caption_1'])], t0=list(df['caption_0']), t1=list(df['caption_1']))
 
 def clip_text(xs):
     import clip
@@ -101,7 +102,7 @@ if part == 'text':
     IT, W = items(st), wino(st)
     glob = F.normalize(Sev['glob'].float(), dim=-1).to(dev); gb = F.normalize(B['glob'][:1000].float(), dim=-1).to(dev)
     for run in args:
-        if os.path.exists(f'{OUT}text_{run}.pt'): print('have', run); continue
+        if os.path.exists(f'{OUT}text2_{run}.pt'): print('have', run); continue
         t0 = time.time(); res = {}; m = None if run == 'clip' else load(run, V); blind = m is not None and m.arm == 'blind'
         def score(st_, txt):
             """-> f(I) = per-item score with images I, bank prior per caption"""
@@ -115,7 +116,7 @@ if part == 'text':
             res[k] = dict(img=I, true=fp(I) - fn(I), other=torch.stack([fp(j) - fn(j) for j in o]), prior=bp - bn)
         i0, i1 = torch.tensor(W['i0']), torch.tensor(W['i1']); f0, b0 = score(W['s0'], W['t0']); f1, b1 = score(W['s1'], W['t1'])
         res['wino'] = dict(s00=f0(i0), s01=f0(i1), s10=f1(i0), s11=f1(i1), b0=b0, b1=b1)     # s<caption><image>
-        torch.save(res, f'{OUT}text_{run}.pt'); print(run, {k: round(win(v['true']).mean().item(), 4) for k, v in res.items() if k != 'wino'}, f'{time.time() - t0:.0f}s', flush=True)
+        torch.save(res, f'{OUT}text2_{run}.pt'); print(run, {k: round(win(v['true']).mean().item(), 4) for k, v in res.items() if k != 'wino'}, f'{time.time() - t0:.0f}s', flush=True)
     print('DONE')
 
 if part == 'coco':
@@ -156,7 +157,7 @@ if part == 'coco':
     print('DONE')
 
 if part == 'summary':
-    P = {f[5:-3]: torch.load(OUT + f, weights_only=False) for f in sorted(os.listdir(OUT)) if f.startswith('text_')}
+    P = {f[6:-3]: torch.load(OUT + f, weights_only=False) for f in sorted(os.listdir(OUT)) if f.startswith('text2_')}
     pr = {k: torch.stack([P[r][k]['true'] for r in P if r.startswith('blind_e30')]).mean(0) for k in TEXT}
     grp = collections.OrderedDict()
     for r in P: grp.setdefault(r.rsplit('_s', 1)[0] if r != 'clip' else r, []).append(r)
@@ -174,7 +175,7 @@ if part == 'summary':
             ig = torch.stack([((x['s00'] > x['s01']) & (x['s11'] > x['s10'])).float() for x in q]); ids = torch.arange(tx.shape[1])
             z[nm] = dict(text=boot(tx.mean(0), ids), image=boot(ig.mean(0), ids), group=boot((tx * ig).mean(0), ids))
         out[g]['wino'] = z
-    json.dump(out, open(OUT + 'summary.json', 'w'), indent=1)
+    json.dump(out, open(OUT + 'summary2.json', 'w'), indent=1)
     f = lambda x: f'{x[0]:.3f}[{x[1]:.3f},{x[2]:.3f}]'
     for k in TEXT:
         print(f'\n== {k}  n={out["clip"][k]["n"]} prior-wrong={out["clip"][k]["n_wrong"]}')

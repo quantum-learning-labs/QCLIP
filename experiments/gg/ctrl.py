@@ -52,7 +52,9 @@ class Bow(nn.Module):
     def tables(s, g): z = s.f(g); return [F.log_softmax(l(z), -1) for l in s.h]          # per image: 3 x [I, V]
     def ll(s, T, C, io):
         return sum((T[h][io[:, None], C[h].clamp(min=0)] * (C[h] >= 0)).sum(1) for h in range(3))
+REG = os.environ.get('BOWREG')                                   # word bag that also sees the region text (control D); global image only
 def train_bow():
+    if REG: rg = pickle.load(open('out/gg/reg/regions.pkl', 'rb')); RC = pack([x[1] for x in rg]); RI = torch.tensor([x[0] for x in rg]); say('region text', len(rg))
     m = Bow().to(dev); opt = torch.optim.AdamW(m.parameters(), 1e-3, weight_decay=1e-4); C = pack(trS); Cv = pack(vaS); best = (-1e9, None)
     def vll():
         m.eval(); o = 0.
@@ -63,6 +65,8 @@ def train_bow():
     for e in range(12):
         for idx in torch.randperm(len(trI)).split(2048):
             u, inv = torch.unique(trI[idx], return_inverse=True); T = m.tables(GL[u].to(dev)); l = -m.ll(T, [c[idx].to(dev) for c in C], inv.to(dev)).mean()
+            if REG:
+                k = torch.randint(len(RI), (2048,)); u, inv = torch.unique(RI[k], return_inverse=True); l = l - m.ll(m.tables(GL[u].to(dev)), [c[k].to(dev) for c in RC], inv.to(dev)).mean()
             opt.zero_grad(); l.backward(); opt.step()
         v = vll(); say('bow epoch', e, 'val_ll', round(v, 4))
         if v > best[0]: best = (v, {k: x.clone() for k, x in m.state_dict().items()})
@@ -114,6 +118,22 @@ with torch.no_grad():
         Lb = torch.stack([sum(Tb[h][j][C[h].clamp(min=0)].mul(C[h] >= 0).sum(1) for h in range(3)) for j in range(len(gb))])
         M[s]['bow'] = L - lme(Lb)[None]
 say('bow scored')
+if REG:   # control D: retrieval with CLIP, text choice on the scoreboard sets (PMI against the same 1000-image bank)
+    W = (0, .1, .2, .3, .5, .75, 1., 1.5, 2., 3.)
+    def combo(names):
+        best = (-1, None)
+        for w in itertools.product(W, repeat=len(names)):
+            if names[0] == 'clip' and w[0] == 0: continue
+            v = rec(sum(x * M['val'][n] for x, n in zip(w, names)), sets['val'][2][2])['rsum']
+            if v > best[0]: best = (v, w)
+        t = rec(sum(x * M['test'][n] for x, n in zip(best[1], names)), sets['test'][2][2]); return dict(t, w=best[1], val=best[0])
+    res = {'bow_alone': rec(M['test']['bow'], sets['test'][2][2]), 'clip+bow': combo(['clip', 'bow'])}; sys.argv = ['board.py', 'none']; import board
+    for k, (I, p, n, _, _) in board.items(st).items():
+        Ti = bow.tables(F.normalize(Sev['glob'].float(), dim=-1).to(dev)); I = torch.tensor(I, device=dev)
+        def sc(x):
+            C = [c.to(dev) for c in pack(x)]; lb = torch.stack([sum((Tb[h][j][C[h].clamp(min=0)] * (C[h] >= 0)).sum(1) for h in range(3)) for j in range(1000)]); return bow.ll(Ti, C, I) - lme(lb)
+        d = (sc(p) - sc(n)).detach(); res[k] = round(((d > 0).float() + .5 * (d == 0).float()).mean().item(), 4)
+    say(json.dumps(res)); json.dump(res, open(OUT + 'ctrl_bowreg.json', 'w'), indent=1); print('DONE'); sys.exit()
 adp = Adp().to(dev); opt = torch.optim.AdamW(adp.parameters(), 3e-4, weight_decay=1e-4)
 keep = [j for j, t in enumerate(trT) if t is not None]; Ttr = ctext([trT[j] for j in keep]); Itr = trI[keep]; say('train text encoded', len(keep))
 byimg = collections.defaultdict(list)

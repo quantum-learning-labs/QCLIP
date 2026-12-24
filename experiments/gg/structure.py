@@ -7,6 +7,7 @@ are folded into the predicate: (a, to, left) + (left, of, b) -> (a, "to left of"
 the relation word of the triple. Words are lemmatised with a vocabulary-level spaCy map (built once, cached).
 
 struct(diagram) -> dict(nouns=[lemma], mods=[[lemma,...] per noun], frames=[(subj noun idx, predicate string, obj noun idx)])"""
+import re
 from collections import defaultdict, deque
 from modules.models.fusion.caption_graph import caption_graph, AUX, NONADJ
 
@@ -47,6 +48,14 @@ def _mods_pos(diagram, is_noun):
         p = min(right or list(dist), key=lambda p: (dist[p], abs(p - i)))
         out.append((p, i))
     return out
+
+
+def forward(diagram, caption):
+    """diagram with its words in caption order.  text_processor.text2diagram emits them right to left (SugarCrepe, Winoground, VG regions); COCO / ARO / SVO files are
+    stored left to right.  struct() reads direction off the positions, so the order is checked against the caption, never assumed."""
+    w = re.sub(r"[^\w\s]", '', str(caption).lower()).split(); pos = [w.index(x) for x in (re.sub(r"[^\w\s]", '', a.lower()) for a, _, _ in diagram) if w.count(x) == 1]
+    up = sum(b > a for a, b in zip(pos, pos[1:])); dn = sum(b < a for a, b in zip(pos, pos[1:]))
+    return list(diagram)[::-1] if dn > up else list(diagram)
 
 
 def struct(diagram):
