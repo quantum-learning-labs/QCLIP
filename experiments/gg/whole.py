@@ -1,0 +1,33 @@
+"""Word-free direction on the WHOLE photo (no true boxes given): "s p o" vs "o p s", raw log p(c|i), on the balanced items of balanced.py: per (predicate, noun pair) equally many of each direction, so every rule that
+looks at the words only scores exactly .5, also if the photo rescales it.  Where direction is lost, on the items whose two true boxes are both covered by different detector boxes (IoU >= .5):
+  free = the model points by itself | forced = pointer fixed to the best-overlapping detector boxes | true = role layer on the true boxes.      whole.py <run>...  -> out/gg/probe/whole_<first run>.json"""
+import sys, os, json, pickle, collections, random, torch, torch.nn.functional as F
+sys.argv = ['board.py', 'none'] + sys.argv[1:]; sys.path.insert(0, os.path.dirname(__file__)); import board as Bo, gg as G; dev = 'cuda'; D = 'data/'; NEG = -1e4
+runs = sys.argv[2:]; st = pickle.load(open(G.ST, 'rb')); V = Bo.vocab(st); LM = json.load(open(f'out/gg/lemmas{G.V2}.json')); art = lambda p: ' '.join(w for w in p.split() if w not in ('the', 'a', 'an'))
+SYM = {'near', 'next to', 'beside', 'with', 'and', 'by', 'touching', 'close to', 'around', 'along', 'at', 'of', 'against', 'besides', 'alongside', 'in', 'have', 'has', 'are', 'is', 'together', 'talking to', 'facing'}
+P = torch.load('out/gg/probe/data.pt', weights_only=False); rel = [(a, b, art(p), s, o, i) for a, b, p, s, o, i in P['rel']]; pc = collections.Counter(r[2] for r in rel); PV = {w for w, _ in pc.most_common(600)}
+im = sorted({r[5] for r in rel}); random.Random(0).shuffle(im); ho = set(im[:len(im) // 2]); grp = collections.defaultdict(lambda: ([], []))
+for r in rel:
+    if r[5] in ho and r[3] != r[4] and r[2] in PV and r[2] not in SYM: k = tuple(sorted(r[3:5])); grp[(r[2], *k)][int(r[3] != k[0])].append(r)
+te = []
+for g in grp.values(): n = min(map(len, g)); te += [r for h in g for r in random.Random(1).sample(h, n)]
+N = lambda w: w if V['n'](w) else LM['n'].get(w.split()[-1], w.split()[-1]) if w.split() else w; T = lambda p: ' '.join(w if V['t'](w) else LM['p'].get(w, w) for w in p.split())
+ok = [r for r in te if V['n'](N(r[3])) and V['n'](N(r[4])) and N(r[3]) != N(r[4]) and any(V['t'](w) for w in T(r[2]).split())]; bal = collections.Counter((r[2], N(r[3]) < N(r[4]), *sorted((N(r[3]), N(r[4])))) for r in ok)
+assert all(bal[(p, not d, a, b)] == c for (p, d, a, b), c in bal.items()), 'not balanced'; print('items', len(te), 'all words known', len(ok), 'photos', len({r[5] for r in ok}), flush=True)
+meta = {int(r['image_id']): int(r['coco_id']) for r in json.load(open(D + 'vg/raw/image_data.json')) if r.get('coco_id')}; imtr = {int(k): int(v) for k, v in torch.load(D + 'react/img_coco_train2017.pt', weights_only=False).items()}
+row = torch.tensor([imtr[meta[r[5]]] for r in ok]); Str = G.sites(D + 'react/graphs_train.pt', D + 'react/crops_train.pt'); u, inv = torch.unique(row, return_inverse=True); S = {k: Str[k][u].clone() for k in ('feat', 'geom', 'mask', 'glob', 'box')}; wh = torch.load('out/gg/reg/imsize.pt', weights_only=False)[u].float()
+g = P['G']; tb = lambda j: (lambda q: torch.cat([q[:, :2] - q[:, 2:4] / 2, q[:, :2] + q[:, 2:4] / 2], 1))(g[torch.tensor([r[j] for r in ok])]); bx = (S['box'] / wh[:, None].repeat(1, 1, 2).clamp(min=1))[inv]
+def iou(t): lo, hi = torch.maximum(t[:, None, :2], bx[..., :2]), torch.minimum(t[:, None, 2:], bx[..., 2:]); q = (hi - lo).clamp(min=0).prod(-1); ar = lambda z: (z[..., 2:] - z[..., :2]).clamp(min=0).prod(-1); return torch.where(S['mask'][inv], q / (ar(t)[:, None] + ar(bx) - q).clamp(min=1e-9), torch.zeros(()))
+(va, ja), (vb, jb) = iou(tb(0)).max(1), iou(tb(1)).max(1); cov = (va >= .5) & (vb >= .5) & (ja != jb); print('both objects detected, different boxes: %.3f' % cov.float().mean(), flush=True)
+cap = lambda s, p, o: dict(nouns=[s, o], mods=[[], []], frames=[(0, p, 1)]); Cp = [c.to(dev) for c in G.encode_all([cap(N(r[3]), T(r[2]), N(r[4])) for r in ok], V)]; Cn = [c.to(dev) for c in G.encode_all([cap(N(r[4]), T(r[2]), N(r[3])) for r in ok], V)]; io = inv.to(dev); cl = torch.tensor([r[5] for r in ok]); win = lambda d: ((d > 0).float() + .5 * (d == 0).float()).cpu()
+XG = torch.cat([P['X'].float(), g[:, :5], torch.ones(len(g), 1)], 1); XT = torch.stack([XG[torch.tensor([r[0] for r in ok])], XG[torch.tensor([r[1] for r in ok])]], 1).to(dev); W, Q = {}, {}; M = 2 + G.NOBJ
+def fix(js, jo): e = torch.zeros(len(ok), G.K + 1, M, device=dev); [e[:, k].copy_(torch.full((len(ok), M), NEG, device=dev).scatter(1, (j + 2)[:, None].to(dev), 0.)) for k, j in ((0, js), (1, jo))]; return e
+for run in runs:
+    m = Bo.load(run, V)
+    with torch.no_grad():
+        s = m.image_state(S, torch.arange(len(u)), dev); s['T'] = m.tables(s['phi']); W[run + '|free'] = win(m.loglik(s, Cp, io) - m.loglik(s, Cn, io)); W[run + '|forced'] = win(m.loglik(s, Cp, io, extra=fix(ja, jb)) - m.loglik(s, Cn, io, extra=fix(jb, ja)))
+        e = m.eta(m.role_state(XT), Cp[3][:, :1])[:, 0]; W[run + '|true'] = win(e[:, 0] - e[:, 1]); q = torch.stack([(s['logpi'][io] + s['T']['n'][io, :, Cp[0][:, k]]).masked_fill(~s['valid'][io], NEG).softmax(-1).cpu() for k in (0, 1)], 1); J = torch.stack([ja, jb], 1) + 2
+        Q[run] = dict(right_box=((q.argmax(-1) == J).float().mean(1)[cov]).mean().item(), p_right=q.gather(2, J[..., None]).squeeze(-1)[cov].mean().item(), null=q[..., 0][cov].mean().item(), whole=q[..., 1][cov].mean().item(), contrast=((q[:, 0].gather(1, J[:, :1]) * q[:, 1].gather(1, J[:, 1:]) - q[:, 0].gather(1, J[:, 1:]) * q[:, 1].gather(1, J[:, :1])).abs())[cov].mean().item())
+    print(run, {k.split('|')[1]: (round(W[k].mean().item(), 3), round(W[k][cov].mean().item(), 3)) for k in W if k.startswith(run + '|')}, {k: round(v, 3) for k, v in Q[run].items()}, flush=True)
+gl = F.normalize(S['glob'][inv].float(), dim=-1).to(dev); tx = lambda f: Bo.clip_text([f(r) for r in ok]); W['clip|free'] = win((gl * (tx(lambda r: f'a {r[3]} {r[2]} a {r[4]}') - tx(lambda r: f'a {r[4]} {r[2]} a {r[3]}'))).sum(-1)); print('clip', W['clip|free'].mean().item())
+json.dump(dict(W={k: v.tolist() for k, v in W.items()}, Q=Q, img=cl.tolist(), cov=cov.tolist(), pred=[r[2] for r in ok]), open(f'out/gg/probe/whole_{runs[0]}.json', 'w')); print('WHOLE DONE')
