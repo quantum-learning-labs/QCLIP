@@ -15,7 +15,8 @@ Arms: gg | blind (sites = the nouns' own word embeddings: text-only prior) | ver
 import argparse, json, math, os, pickle, random, sys, time, collections
 import torch, torch.nn as nn, torch.nn.functional as F
 
-D = 'data/'; ST = 'out/gg/struct.pkl'
+V2 = '2' if os.environ.get('GG_STRUCT') == '2' else ''      # parses v2: "on the LEFT side of" keeps left / right in the predicate
+D = 'data/'; ST = f'out/gg/struct{V2}.pkl'
 K, MM, FF, TT, NOBJ = 6, 3, 5, 4, 12          # nouns, modifiers per noun, frames, tokens per predicate, detections per image
 NEG = -1e4
 
@@ -86,7 +87,7 @@ def sites(graph_file, crops_file):
 
 # ---------------------------------------------------------------------------------------------------------------------------- model
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False):
         super().__init__()
         self.arm, self.d, self.lam, self.noglobal, self.excl = arm, d, lam, noglobal, excl
         self.enc = nn.Linear(512 + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
@@ -96,9 +97,12 @@ class GG(nn.Module):
             self.register_buffer(f'lp0_{nm}', v.logp0.clone())
             setattr(self, f'E_{nm}', nn.Parameter(torch.randn(len(v), d)))
             setattr(self, f'b_{nm}', nn.Parameter(torch.zeros(len(v))))
-        Vt = len(V['t'])
+        Vt = len(V['t']); self.geo = geo; dphi = d
+        if geo:   # role register: the role layer reads a state prepared from the box position only, never from the crop, so direction cannot be learnt from what the objects are
+            d = 32; self.genc = nn.Sequential(nn.Linear(5, 64), nn.GELU(), nn.Linear(64, d)); self.chi_null = nn.Parameter(F.normalize(torch.randn(d), dim=0))
         self.A = nn.Parameter(torch.zeros(d, d))                       # shared role potential (eta) / shared antisymmetric form (bil)
         self.U = nn.Parameter(torch.randn(Vt, r, d) * .3); self.sg = nn.Parameter(torch.zeros(Vt, r))
+        d = dphi
         if arm == 'bil': self.Wb = nn.Parameter(torch.randn(Vt, r, d) * .3)
         if arm == 'blind': self.wemb = nn.Embedding(len(V['n']), d)
         if arm == 'ggp':   # text prior inside the role layer and the modifier head (product with the image factors)
@@ -120,8 +124,14 @@ class GG(nn.Module):
         sal = torch.cat([self.null_logit.expand(len(idx), 1), self.sal(x).squeeze(-1)], 1)
         logpi = torch.log_softmax(sal.masked_fill(~valid, NEG), -1)
         st = dict(phi=phi, valid=valid, logpi=logpi)
+        if self.geo: st['chi'] = torch.cat([F.normalize(self.chi_null, dim=0).expand(len(idx), 1, -1), self.role_state(x)], 1)
         if self.excl: st['lx'] = self.log_excl(torch.cat([gg[:, None, :4], g[:, :, :4]], 1))
         return st
+
+    def role_state(self, x):
+        """site inputs [..., 518] -> role-register state: from the box (cx, cy, w, h, log area) if geo, else the shared site state of an object"""
+        if not self.geo: return F.normalize(self.enc(x) + self.kind[0], dim=-1)
+        g = x[..., 512:517]; return F.normalize(self.genc(torch.cat([g[..., :4] * 2 - 1, g[..., 4:].clamp(min=-9) / 3], -1)), dim=-1)
 
     @staticmethod
     def log_excl(g):
@@ -215,7 +225,7 @@ class GG(nn.Module):
             delta = delta + torch.einsum('pjd,de,ple->pjl', phi, self.A - self.A.t(), phi)[:, None]
             E = Et + F.logsigmoid(delta)
         else:
-            e = self.eta(phi, tok)                                                                        # [P, F+1, M]
+            e = self.eta(st['chi'][img_of] if self.geo else phi, tok)                                                                        # [P, F+1, M]
             dl = e[:, :, :, None] - e[:, :, None, :]
             if self.arm == 'ggp':   # + text role potential of the frame's subject / object noun words
                 et = self.eta(F.normalize(self.wt(nn_), dim=-1), tok, self.At, self.Ut, self.sgt)       # [P, F+1, K+1]
@@ -264,7 +274,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
-    ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true')
+    ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true'); ap.add_argument('--geo', action='store_true')
     ap.add_argument('--regions', default='none', choices=['none', 'whole', 'reduced'])      # VG region text: scored on the whole image | on the reduced scene
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
@@ -296,11 +306,11 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl).to(dev)
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo).to(dev)
     say('params', sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     if a.regions != 'none':
-        rg = pickle.load(open('out/gg/reg/regions.pkl', 'rb'))
+        rg = pickle.load(open(f'out/gg/reg/regions{V2}.pkl', 'rb'))
         if a.smoke: rg = [x for x in rg if x[0] in set(tri.tolist())]
         RC = encode_all([x[1] for x in rg], V); RB = torch.tensor([x[2] for x in rg]); wh = torch.load('out/gg/reg/imsize.pt', weights_only=False)     # [I, 2] pixel sizes
         SB = Str['box'] / wh[:, None].repeat(1, 1, 2).clamp(min=1); rgroups = collections.defaultdict(list)

@@ -9,7 +9,7 @@ for ss in st['train']:
 V = {'n': G.Vocab(cn, 3000), 'm': G.Vocab(cm, 2000), 't': G.Vocab(ct, 2000)}
 def load(run):
     a = json.loads(open(f'out/gg/runs/{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False)).to(dev); m.load_state_dict(torch.load(f'out/gg/runs/{run}/best.pt', map_location=dev)); return m.eval()
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False)).to(dev); m.load_state_dict(torch.load(f'out/gg/runs/{run}/best.pt', map_location=dev)); return m.eval()
 Sev = G.sites(D + 'react/graphs_eval.pt', D + 'react/crops_eval.pt'); mp = {int(k): int(v) for k, v in torch.load(D + 'react/img_aro.pt', weights_only=False).items()}
 P = torch.load('out/gg/probe/data.pt', weights_only=False); X, Gm = P['X'].float().to(dev), P['G'].to(dev); XG = torch.cat([X, Gm], 1)
 meta = {int(r['image_id']): (r['width'], r['height']) for r in json.load(open(D + 'vg/raw/image_data.json'))}
@@ -53,5 +53,5 @@ for k in ('full', 'crop', 'geom'):
     with torch.no_grad(): h = m.eta(XT, Pp); rep('supervised_' + k, h[:, 0] - h[:, 1])
 for run in sys.argv[1:] or ['gg_e30_s0', 'gg_e30_s1', 'gg_e30_s2', 'gg_e30_s3', 'gg_e30d64_s0', 'gg_e30d64_s1', 'gg_e30ng_s0', 'gg_e30ng_s1', 'ggp_e30_s0', 'ggp_e30_s1', 'ggp_e30d64_s0', 'ggp_e30d64_s1', 'ggp_e30ng_s0', 'ggp_e30ng_s1']:
     m = load(run)
-    with torch.no_grad(): e = m.eta(F.normalize(m.enc(XT) + m.kind[0], dim=-1), tk[:, None])[:, 0]; rep(run, e[:, 0] - e[:, 1])
-json.dump(res, open('out/gg/probe/balanced' + ('_' + sys.argv[1] if sys.argv[1:] else '') + '.json', 'w'), indent=1); json.dump(W_, open('out/gg/probe/balanced_items' + ('_' + sys.argv[1] if sys.argv[1:] else '') + '.json', 'w')); print('DONE')
+    with torch.no_grad(): e = m.eta(m.role_state(XT), tk[:, None])[:, 0]; rep(run, e[:, 0] - e[:, 1])
+BP = os.environ.get('BAL_OUT', 'balanced'); SF = '_' + sys.argv[1] if sys.argv[1:] else ''; json.dump(res, open(f'out/gg/probe/{BP}{SF}.json', 'w'), indent=1); json.dump(W_, open(f'out/gg/probe/{BP}_items{SF}.json', 'w')); print('DONE')

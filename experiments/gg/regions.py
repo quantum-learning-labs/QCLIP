@@ -57,12 +57,13 @@ if part == 'build':
         except Exception: bad += 1; continue
         new['n'].update(s['nouns']); new['n'].update(m for ms in s['mods'] for m in ms); [new['p'].update(p.split()) for _, p, _ in s['frames']]
     ad = S.build_lemmas({r: {w for w in new[r] if w not in lm[r]} for r in new}, spacy.load('en_core_web_sm', disable=['parser', 'ner'])); lm = {r: {**ad[r], **lm[r]} for r in lm}
-    json.dump(lm, open(O + 'lemmas_plus.json', 'w')); S.set_lemmas(lm); st = {}
+    if S.KEEP_REL_MODS: lm['p']['left'] = 'left'
+    v2 = '2' if S.KEEP_REL_MODS else ''; json.dump(lm, open(O + f'lemmas_plus{v2}.json', 'w')); S.set_lemmas(lm); st = {}
     for p, d in dg.items():
         try: s = S.struct(d)
         except Exception: continue
         if s['nouns']: st[p] = s
-    out = [(i, st[p], b) for i, p, b in pickle.load(open(O + 'sample.pkl', 'rb')) if p in st]; pickle.dump(out, open(O + 'regions.pkl', 'wb'))
+    out = [(i, st[p], b) for i, p, b in pickle.load(open(O + 'sample.pkl', 'rb')) if p in st]; pickle.dump(out, open(O + f'regions{v2}.pkl', 'wb'))
     fr = [f for _, s, _ in out for f in s['frames']]; print('region captions', len(out), 'images', len({x[0] for x in out}), 'struct errors', bad, 'with a frame', sum(bool(s['frames']) for _, s, _ in out), 'with a modifier', sum(any(s['mods']) for _, s, _ in out))
     def before(p, s, f):      # subject word really precedes the object word in the phrase
         w = p.split(); inv = lambda l: [i for i, x in enumerate(w) if S.lem(x) == l]; a, c = inv(s['nouns'][f[0]]), inv(s['nouns'][f[2]]); return None if len(a) != 1 or len(c) != 1 else a[0] < c[0]

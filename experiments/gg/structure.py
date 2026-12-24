@@ -7,13 +7,14 @@ are folded into the predicate: (a, to, left) + (left, of, b) -> (a, "to left of"
 the relation word of the triple. Words are lemmatised with a vocabulary-level spaCy map (built once, cached).
 
 struct(diagram) -> dict(nouns=[lemma], mods=[[lemma,...] per noun], frames=[(subj noun idx, predicate string, obj noun idx)])"""
-import re
+import os, re
 from collections import defaultdict, deque
 from modules.models.fusion.caption_graph import caption_graph, AUX, NONADJ
 
 DET = {'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'there', "'s", 'its', 'their', 'his', 'her', 'it'}
 REL_NOUNS = {'left', 'right', 'top', 'front', 'back', 'side', 'middle', 'bottom', 'edge', 'end', 'corner', 'center', 'centre', 'inside',
              'outside', 'behind', 'rear', 'underside', 'background', 'foreground'}
+KEEP_REL_MODS = os.environ.get('GG_STRUCT') == '2'      # structures v2 (2026-12-24); v1 dropped these words
 LEMMA = {'n': {}, 'p': {}}   # filled by set_lemmas: role ('n' nouns/modifiers, 'p' predicate tokens) -> {word: lemma}; identity if missing
 
 
@@ -64,7 +65,9 @@ def struct(diagram):
     nouns, triples = caption_graph(diagram)
     npos = [p for p, _ in nouns]
     mods = _mods_pos(diagram, is_noun)
-    modpos = {m for _, m in mods}
+    # a modifier of a relational noun belongs to the relation ("on the LEFT side of"), not to an object: it stays in the predicate (KEEP_REL_MODS)
+    relmods = {m for p, m in mods if words[p] in REL_NOUNS} if KEEP_REL_MODS else set()
+    modpos = {m for _, m in mods} - relmods
     # fold relational nouns into frames
     rel = [k for k, p in enumerate(npos) if words[p] in REL_NOUNS]
     tr = list(triples); folded = set()

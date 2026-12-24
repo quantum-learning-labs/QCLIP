@@ -24,13 +24,13 @@ def vocab(st):
 
 def load(run, V):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 
 def imgmap(f): return {int(k): int(v) for k, v in torch.load(D + 'react/' + f, weights_only=False).items()}
 
 def items(st):
     """test -> (image rows, pos structs, neg structs, pos text, neg text)"""
-    S.set_lemmas(json.load(open('out/gg/lemmas.json'))); out = {}
+    S.set_lemmas(json.load(open(f'out/gg/lemmas{G.V2}.json'))); out = {}
     svo, aro, coco = imgmap('img_svo.pt'), imgmap('img_aro.pt'), imgmap('img_coco_val2017.pt')
     for k, f, col, mp, a, b in (('svo_swap_full', 'svo-probes/processed/swap_full.pkl', 'pos_image_id', svo, 'corrected_sentence', 'swapped_sentence'),
                                 ('aro_rel', 'aro/processed/test_rel.pkl', 'image_id', aro, 'true_caption', 'false_caption'),
@@ -43,7 +43,7 @@ def items(st):
     return out
 
 def wino(st):
-    S.set_lemmas(json.load(open('out/gg/lemmas.json'))); df = pickle.load(open(D + 'winoground/processed/test.pkl', 'rb')); m = imgmap('img_winoground.pt')
+    S.set_lemmas(json.load(open(f'out/gg/lemmas{G.V2}.json'))); df = pickle.load(open(D + 'winoground/processed/test.pkl', 'rb')); m = imgmap('img_winoground.pt')
     return dict(i0=[m[int(x)] for x in df['image_0']], i1=[m[int(x)] for x in df['image_1']], s0=[S.struct(S.forward(d, c)) for d, c in zip(df['caption_0_diagram'], df['caption_0'])],
                 s1=[S.struct(S.forward(d, c)) for d, c in zip(df['caption_1_diagram'], df['caption_1'])], t0=list(df['caption_0']), t1=list(df['caption_1']))
 
