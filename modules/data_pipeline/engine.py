@@ -5,6 +5,23 @@ from modules.utils.analysis import tn_metadata, analyse_einsum
 from torchvision.transforms import v2
 from modules.utils.factory import build_dataset, load_obj
 
+def caption_order(df, name=''):
+    """SugarCrepe and Winoground diagrams are stored RIGHT TO LEFT (text_processor.text2diagram output); COCO / ARO / SVO files left to right.  caption_graph reads
+    subject / object off word positions, so each diagram is checked against its caption and put in caption order (never assumed)."""
+    import re
+    cl = lambda s: re.sub(r"[^\w\s]", '', str(s).lower()); n = 0
+    for c in [c for c in df.columns if c.endswith('_diagram') and c[:-8] in df.columns]:
+        out = []
+        for d, s in zip(df[c], df[c[:-8]]):
+            if isinstance(d, (list, tuple)) and len(d) > 1 and isinstance(s, str) and len(d[0]) == 3:
+                w = cl(s).split(); p = [w.index(x) for x in (cl(e[0]) for e in d) if w.count(x) == 1]
+                if sum(b < a for a, b in zip(p, p[1:])) > sum(b > a for a, b in zip(p, p[1:])): d = list(d)[::-1]; n += 1
+            out.append(d)
+        df[c] = out
+    if n: print(f"caption order: {n} right-to-left diagrams reversed in {name}")
+    return df
+
+
 class DataEngine:
     def __init__(self, config, ansatz, device):
         self.config = config
@@ -44,7 +61,7 @@ class DataEngine:
                 data = data.sample(frac=self.config['train_frac'], random_state=0).reset_index(drop=True)
             return self._register(self.ansatz.compile_dataset(data, **compile_kwargs))
         elif split not in ['train', 'val']:
-            data = load_pkl(self.config["dataset"]["test"][split]["text_path"])
+            data = caption_order(load_pkl(self.config["dataset"]["test"][split]["text_path"]), split)
             compiled_data = self.ansatz.compile_dataset(data, **compile_kwargs)
             return self._register(compiled_data)
         else:
