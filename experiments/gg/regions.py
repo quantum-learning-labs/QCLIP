@@ -10,13 +10,14 @@ norm = lambda s: re.sub(r'\s+', ' ', re.sub(r"[^a-z0-9' -]", ' ', s.lower())).st
 if part == 'sample':
     meta = {int(r['image_id']): r for r in json.load(open(D + 'vg/raw/image_data.json'))}; excl = set(json.load(open('out/gg/aro_overlap_coco_ids.json')))
     imtr = {int(k): int(v) for k, v in torch.load(D + 'react/img_coco_train2017.pt', weights_only=False).items()}
-    rel = torch.load('out/gg/probe/data.pt', weights_only=False)['rel']; im = sorted({r[5] for r in rel}); random.Random(0).shuffle(im); ho = set(im[:len(im) // 2])
+    rel = torch.load('out/gg/probe/data.pt', weights_only=False)['rel']; im = sorted({r[5] for r in rel}); random.Random(0).shuffle(im); ho = set(im[:len(im) // 2]); hoc = {int(meta[i]['coco_id']) for i in ho if i in meta and meta[i].get('coco_id')}     # VG holds some COCO photos twice: exclude by COCO id too
     aro = {int(i) for f in ('test_rel', 'test_att') for i in pickle.load(open(D + f'aro/processed/{f}.pkl', 'rb'))['image_id']}
     z = zipfile.ZipFile(D + 'vg/raw/region_descriptions.json.zip'); R = json.load(z.open(z.namelist()[0])); out, c, rng = [], collections.Counter(), random.Random(0)
     for r in R:
         i = int(r.get('id', r['regions'][0]['image_id'] if r['regions'] else -1)); m = meta.get(i); co = m and m.get('coco_id')
         if not co or int(co) not in imtr: c['not a COCO train image'] += 1; continue
         if i in aro or int(co) in excl: c['ARO'] += 1; continue
+        if int(co) in hoc: c['direction test (COCO id)'] += 1; continue
         if i in ho: c['direction test'] += 1; continue
         c['used'] += 1; seen = {}
         for q in r['regions']:
