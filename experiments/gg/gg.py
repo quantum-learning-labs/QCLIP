@@ -419,11 +419,11 @@ def main():
         groups = collections.defaultdict(list)
         for ci, ii in enumerate(tri.tolist()): groups[ii].append(ci)
         groups = [torch.tensor(v) for v in groups.values()]; nimg = len(groups); step = 0; t0 = time.time()
-        ep0 = 0; last = f'{a.out}/last.pt'
-        if a.grid and os.path.exists(last):   # continue after an interruption (pool machines switch to Windows): model, optimiser and best epoch; every epoch has its own seed, so the photo order is the same
+        ep0 = 0; last = f'{a.out}/last.pt'; keep = a.grid or a.names == 'content'
+        if keep and os.path.exists(last):   # continue after an interruption (pool machines switch to Windows): model, optimiser and best epoch; every epoch has its own seed, so the photo order is the same
             q = torch.load(last, map_location=dev); model.load_state_dict(q['model']); opt.load_state_dict(q['opt']); ep0, best, bestep, step = q['ep'] + 1, q['best'], q['bestep'], q['step']; say(f'RESUMED at epoch {ep0}')
         for ep in range(ep0, a.epochs):
-            if a.grid: torch.manual_seed(1000 * (a.seed + 1) + ep)
+            if keep: torch.manual_seed(1000 * (a.seed + 1) + ep)
             perm = torch.randperm(nimg)
             for i in range(0, nimg, a.bs):
                 j = torch.cat([groups[g] for g in perm[i:i + a.bs].tolist()])
@@ -440,7 +440,7 @@ def main():
             vrole = swap_acc(vr, vac, vai, Str); vmod = swap_acc(vm, vac, vai, Str)
             say(f'EPOCH {ep} val_ll {vll:.4f} val_role_swap {vrole:.4f} val_mod_swap {vmod:.4f} ({len(vr)}/{len(vm)} pairs) {time.time() - t0:.0f}s')
             if vll > best: best, bestep = vll, ep; torch.save(model.state_dict(), f'{a.out}/best.pt')
-            if a.grid: torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), ep=ep, best=best, bestep=bestep, step=step), last + '.tmp'); os.replace(last + '.tmp', last)
+            if keep: torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), ep=ep, best=best, bestep=bestep, step=step), last + '.tmp'); os.replace(last + '.tmp', last)
         say(f'best epoch {bestep} val_ll {best:.4f}')
     model.load_state_dict(torch.load(f'{a.out}/best.pt', map_location=dev))
     res = {'arm': a.arm, 'seed': a.seed, 'best_epoch': bestep, 'val_ll': best,
