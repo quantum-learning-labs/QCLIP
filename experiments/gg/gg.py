@@ -102,7 +102,7 @@ def grid_sites(split, keys=('grid', 'box', 'glob')):
     for r_ in range(I):
         if not n[r_]: continue
         a, b = int(st[r_]), int(st[r_ + 1]); o = torch.argsort(sc[a:b], descending=True)[:NOBJ]; k = len(o); boxes[r_, :k] = (bx[a:b][o] / wh[r_].repeat(2)).clamp(0, 1); mask[r_, :k] = True; geom[r_, :k, 5] = sc[a:b][o]
-    geom[..., :5] = box_geom(boxes); geom[~mask] = 0; P = [torch.load(p, mmap=not keys) for p in sorted(glob.glob(f'out/gg/grid/{split}_*of*.pt'))]; rows = torch.cat([p['rows'] for p in P]); assert (rows.sort().values == torch.arange(I)).all()
+    geom[..., :5] = box_geom(boxes); geom[~mask] = 0; P = [torch.load(p, mmap='grid' not in keys) for p in sorted(glob.glob(f'out/gg/grid/{split}_*of*.pt'))]; rows = torch.cat([p['rows'] for p in P]); assert (rows.sort().values == torch.arange(I)).all()
     S = dict(geom=geom, mask=mask, box=boxes, key=G['key'])
     for k in keys:
         t = torch.empty(I, *P[0][k].shape[1:], dtype=torch.float16)
@@ -111,7 +111,22 @@ def grid_sites(split, keys=('grid', 'box', 'glob')):
     return S
 
 
-def load_sites(split, grid=''): return crop_sites(split) if grid == 'crop' else grid_sites(split) if grid else sites(D + f'react/graphs_{split}.pt', D + f'react/crops_{split}.pt')
+def load_sites(split, grid=''):
+    if grid == 'both': return both_sites(split)
+    return crop_sites(split) if grid == 'crop' else grid_sites(split) if grid else sites(D + f'react/graphs_{split}.pt', D + f'react/crops_{split}.pt')
+
+
+def both_sites(split):
+    """photo-pass states (feat, glob: 128) and B/32 crop vectors (feat32, glob32: 512) of the same boxes in the same order; geometry of the photo pass"""
+    S, T = grid_sites(split, ('box', 'glob')), sites(D + f'react/graphs_{split}.pt', D + f'react/crops_{split}.pt')
+    return merge_sites(S, T)
+
+
+def merge_sites(S, T):
+    """S: photo-pass sites, T: B/32 crop sites.  Same photos, same boxes, same order: equal masks, detector scores and (if stored) photo keys"""
+    assert torch.equal(S['mask'], T['mask']) and torch.equal(S['geom'][..., 5], T['geom'][..., 5])
+    if 'key' in S: assert len(S['key']) == len(T['key']) and all(int(a) == int(b) for a, b in zip(S['key'], T['key']))
+    return dict({k: v for k, v in S.items() if k != 'grid'}, feat32=T['feat'], glob32=T['glob'])
 
 
 def box_geom(b):
@@ -139,15 +154,25 @@ class WordPart(nn.Module):
         m = (tok >= 0).float()[..., None]; t = tok.clamp(min=0); p, q = (s.p(t) * m).sum(-2), (s.q(t) * m).sum(-2); return ((s.f(i) - s.f(j)) * p).sum(-1) + ((s.a(i) * s.b(j) - s.a(j) * s.b(i)) * q).sum(-1)
 
 
+def log_top(S):
+    """log of a smooth upper bound on the largest eigenvalue of a positive matrix: |S^256|_F^(1/256) <= d^(1/512) x the eigenvalue (at most .8% too large for d = 64;
+    with S^16 it could be 14%, which would cost up to .13 nats per word for a flat spectrum and be read as the price of the shared state)"""
+    l = 0.
+    for _ in range(8): n = S.norm(); S = S / n; l = 2 * (l + n.log()); S = S @ S      # S^(2^k) = e^l S
+    return (l + S.norm().log()) / 256 + 1e-5                                          # 1e-5: keeps it above the eigenvalue after 32-bit rounding
+
+
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32, names='pos', words=False):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32, names='pos', words=False, proper=''):
         super().__init__()
         self.arm, self.d, self.lam, self.noglobal, self.excl = arm, d, lam, noglobal, excl
         # names='content': two registers.  Words (nouns, modifiers, predicate choice) are measured on the content register only, the role layer on the position register only.  Then blank content gives every site the same
         # word probabilities, the pointer mass N(a, b) is symmetric and a role swap changes nothing (T1): direction can only come from content found AT a position.
         self.names = names
+        # proper='fail': every word head reads the one shared site state with total probability 1; a failed read emits the default word p0 (fail_logp)
+        self.proper = proper; assert not proper or (arm == 'gg' and grid != 'win' and names == 'pos' and not words and not excl)
         if grid and names == 'content': self.register_buffer('cell', torch.load('out/gg/grid/cell.pt') if os.path.exists('out/gg/grid/cell.pt') else torch.zeros(196, 128))    # mean patch state at each position
-        self.grid, self.topk, fd = grid, topk, 128 if grid else 512                             # grid: '' separate crops | 'det' photo-pass states on detector boxes | 'win' + sliding windows
+        self.grid, self.topk, fd = grid, topk, {'': 512, 'both': 640}.get(grid, 128)                             # grid: '' separate crops | 'det' photo-pass states on detector boxes | 'win' + sliding windows | 'both' crops and photo-pass states side by side
         if grid == 'win':
             W = windows(); e = torch.arange(14) / 14; ov = lambda lo, hi: (torch.minimum(e + 1 / 14, hi[:, None]) - torch.maximum(e, lo[:, None])).clamp(min=0)
             w = (ov(W[:, 1], W[:, 3])[:, :, None] * ov(W[:, 0], W[:, 2])[:, None]).flatten(1); self.register_buffer('win_w', w / w.sum(-1, keepdim=True)); self.register_buffer('win_box', W); self.register_buffer('win_g', torch.cat([box_geom(W), torch.zeros(len(W), 1)], -1))
@@ -189,7 +214,10 @@ class GG(nn.Module):
         if self.grid == 'win':                                                                  # a window's state = uniform superposition of the patch states inside it
             f = torch.cat([f, torch.einsum('wp,ipd->iwd', self.win_w, pt)], 1); g = torch.cat([g, self.win_g.expand(len(idx), -1, -1)], 1); mk = torch.cat([mk, mk.new_ones(len(idx), len(self.win_g))], 1)
         gl = gl_ if self.grid and self.names == 'content' else S['glob'][idx].to(dev).float(); gg = torch.tensor([.5, .5, 1., 1., 0., 1.], device=dev).expand(len(idx), 6)
-        x = torch.cat([torch.cat([F.normalize(gl, dim=-1), gg], -1)[:, None], torch.cat([F.normalize(f, dim=-1), g], -1)], 1)   # [I,1+NOBJ,518]
+        f, gl = F.normalize(f, dim=-1), F.normalize(gl, dim=-1)
+        if self.grid == 'both':   # each block has unit length
+            f = torch.cat([F.normalize(S['feat32'][idx].to(dev).float(), dim=-1), f], -1); gl = torch.cat([F.normalize(S['glob32'][idx].to(dev).float(), dim=-1), gl], -1)
+        x = torch.cat([torch.cat([gl, gg], -1)[:, None], torch.cat([f, g], -1)], 1)   # [I,1+NOBJ,518]
         xn = torch.cat([x[..., :-6], torch.zeros_like(x[..., -6:])], -1) if self.names == 'content' else x
         phi = self.enc(xn) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), f.shape[1], -1)], 1)
         phi = torch.cat([self.phi_null.expand(len(idx), 1, -1), phi], 1)
@@ -221,12 +249,37 @@ class GG(nn.Module):
 
     def born_logp(self, phi, nm, null_first=True):
         """[..., M, d] -> [..., M, V] log p(w | site) (Born vocabulary measurement); site 0 = null emits p0 when null_first."""
-        E = F.normalize(getattr(self, f'E_{nm}'), dim=-1)
-        born = (phi @ E.t()).pow(2)
-        lp = getattr(self, f'lp0_{nm}') + getattr(self, f'b_{nm}') + torch.log(self.lam + (1 - self.lam) * self.d * born)
-        lp = torch.log_softmax(lp, -1)
+        if self.proper: lp = self.fail_logp(phi, nm)[0]
+        else:
+            E = F.normalize(getattr(self, f'E_{nm}'), dim=-1)
+            born = (phi @ E.t()).pow(2)
+            lp = getattr(self, f'lp0_{nm}') + getattr(self, f'b_{nm}') + torch.log(self.lam + (1 - self.lam) * self.d * born)
+            lp = torch.log_softmax(lp, -1)
         if null_first: lp = torch.cat([getattr(self, f'lp0_{nm}').expand_as(lp[..., :1, :]), lp[..., 1:, :]], -2)
         return lp
+
+    def head_operator(self, nm):
+        """S = sum_w M_w, M_w = p0(w) e^{b_w} [lam I + (1 - lam) d |e_w><e_w|], and log L with L >= its largest eigenvalue"""
+        E = F.normalize(getattr(self, f'E_{nm}'), dim=-1); a = (getattr(self, f'lp0_{nm}') + getattr(self, f'b_{nm}')).exp()
+        S = (1 - self.lam) * self.d * (E.t() * a) @ E + self.lam * a.sum() * torch.eye(self.d, device=E.device)
+        return S, log_top(S)
+
+    def fail_logp(self, phi, nm):
+        """proper word head on unit states phi [..., d]: p(w | phi) = <phi|M_w|phi> / L + (1 - z) p0(w), z = <phi|S|phi> / L = probability that the read succeeds.
+        The words sum to 1 by construction (z is summed from the same terms).  -> log p [..., V], z [...]"""
+        E = F.normalize(getattr(self, f'E_{nm}'), dim=-1); lp0 = getattr(self, f'lp0_{nm}')
+        read = lp0 + getattr(self, f'b_{nm}') + torch.log(self.lam + (1 - self.lam) * self.d * (phi @ E.t()).pow(2)) - self.head_operator(nm)[1]
+        z = read.exp().sum(-1, keepdim=True).clamp(max=1 - 1e-6)
+        return torch.logaddexp(read, torch.log1p(-z) + lp0), z.squeeze(-1)
+
+    @torch.no_grad()
+    def success(self, S, rows, dev, bs=256):
+        """success probability z of each word head over the whole-photo and box sites of the photos `rows` -> {head: (mean, smallest)}"""
+        z = collections.defaultdict(list)
+        for r in rows.split(bs):
+            st = self.image_state(S, r, dev); phi = st['phi'][:, 1:][st['valid'][:, 1:]]
+            for nm in 'nmt': z[nm].append(self.fail_logp(phi, nm)[1])
+        return {nm: (torch.cat(v).mean().item(), torch.cat(v).min().item()) for nm, v in z.items()}
 
     def eta(self, phi, tok, A=None, U=None, sg=None):
         """role potential of each frame's predicate at each site: phi [P, M, d], tok [P, F, T] -> [P, F, M]."""
@@ -243,6 +296,8 @@ class GG(nn.Module):
         T = {'n': self.born_logp(phi, 'n', null_first), 'm': self.born_logp(phi, 'm', null_first)}
         if self.words:   # photo factor of a modifier at a site and its normaliser for every noun (linear in the Born probabilities)
             r = self.b_m.exp() * (self.lam + (1 - self.lam) * self.d * (phi @ F.normalize(self.E_m, dim=-1).t()).pow(2)); T['gm'], T['zm'] = r.log(), (r @ self.wp.mod.exp().t()).log()     # [I, M, Vm], [I, M, Vn]
+        if self.proper:   # the subject or the object site, each with probability 1/2, chooses the predicate word
+            l = self.born_logp(phi, 't', False); T['t'] = torch.logaddexp(l[:, :, None], l[:, None]) - math.log(2); return T
         born = (phi @ F.normalize(self.E_t, dim=-1).t()).pow(2)
         if self.grid == 'win':   # pair head without the M x M x V table: the normaliser is linear in the two sites, sum_t w_t (lam + (1 - lam) d (b_a + b_b) / 2)
             w = (self.lp0_t + self.b_t).exp(); T['bt'], T['zt'] = born, self.lam * w.sum() / 2 + (1 - self.lam) * self.d * .5 * (born @ w); return T
@@ -317,6 +372,7 @@ class GG(nn.Module):
                 dl = dl + (ts - to)[..., None]
             if self.names == 'content': lo = (torch.arange(M, device=dev) >= 2).float(); dl = dl * lo[:, None] * lo[None]     # null and whole photo have no position: no evidence about direction
             if self.words: E = Et + F.logsigmoid(dl + lr[..., None, None]) - (F.logsigmoid(lr)[..., None, None] if self.photo_only else 0.)
+            elif self.proper: E = Et + torch.logaddexp(F.logsigmoid(e)[..., None], F.logsigmoid(-e)[:, :, None]) - math.log(2)   # [sigmoid(eta_s) + sigmoid(-eta_o)] / 2: a two-outcome measurement
             else: E = Et + F.logsigmoid(dl)
         fm = (tok[:, :, 0] >= 0)
         E = torch.where(fm[..., None, None], E, torch.zeros_like(E))
@@ -372,8 +428,8 @@ def main():
     ap.add_argument('--arm', default='gg'); ap.add_argument('--seed', type=int, default=0); ap.add_argument('--out', required=True)
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
     ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true'); ap.add_argument('--geo', action='store_true')
-    ap.add_argument('--grid', default='', choices=['', 'det', 'win', 'crop']); ap.add_argument('--topk', type=int, default=32); ap.add_argument('--names', default='pos', choices=['pos', 'content'])
-    ap.add_argument('--words', action='store_true')
+    ap.add_argument('--grid', default='', choices=['', 'det', 'win', 'crop', 'both']); ap.add_argument('--topk', type=int, default=32); ap.add_argument('--names', default='pos', choices=['pos', 'content'])
+    ap.add_argument('--words', action='store_true'); ap.add_argument('--proper', default='', choices=['', 'fail'])      # word heads: '' post-selected | 'fail' total probability 1, a failed read emits p0
     ap.add_argument('--regions', default='none', choices=['none', 'whole', 'reduced'])      # VG region text: scored on the whole image | on the reduced scene
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
@@ -405,14 +461,14 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk, names=a.names, words=a.words)
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk, names=a.names, words=a.words, proper=a.proper)
     if a.words: model.wp.load_state_dict(torch.load('out/gg/prior.pt'))
-    model.to(dev); assert not (a.grid == 'crop' and a.names == 'content'); assert a.names == 'pos' or a.geo; assert not (a.grid and a.names == 'content') or model.cell.abs().sum() > 0; assert not a.grid or (a.arm == 'gg' and not a.excl and a.regions != 'reduced')
+    model.to(dev); assert not (a.grid in ('crop', 'both') and a.names == 'content'); assert a.names == 'pos' or a.geo; assert not (a.grid and a.names == 'content') or model.cell.abs().sum() > 0; assert not a.grid or (a.arm == 'gg' and not a.excl and a.regions != 'reduced')
     say('params', sum(p.numel() for p in model.parameters() if p.requires_grad))
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr, weight_decay=1e-4)
     if a.regions != 'none':
         rg = pickle.load(open(f'out/gg/reg/regions{V2}.pkl', 'rb'))
-        if a.smoke: rg = [x for x in rg if x[0] in set(tri.tolist())]
+        if a.smoke: few = set(tri.tolist()); rg = [x for x in rg if x[0] in few]
         RC = encode_all([x[1] for x in rg], V); RB = torch.tensor([x[2] for x in rg]); wh = torch.load('out/gg/reg/imsize.pt', weights_only=False)     # [I, 2] pixel sizes
         SB = Str['box'] / wh[:, None].repeat(1, 1, 2).clamp(min=1); rgroups = collections.defaultdict(list)
         for ci, x in enumerate(rg): rgroups[x[0]].append(ci)
@@ -475,6 +531,7 @@ def main():
             vll = evaluate_ll(Str, VA, vai).mean().item()
             vrole = swap_acc(vr, vac, vai, Str); vmod = swap_acc(vm, vac, vai, Str)
             say(f'EPOCH {ep} val_ll {vll:.4f} val_role_swap {vrole:.4f} val_mod_swap {vmod:.4f} ({len(vr)}/{len(vm)} pairs) {time.time() - t0:.0f}s')
+            if a.proper: say('   success z, mean / smallest over validation sites: ' + ' | '.join(f'{nm} {m_:.3f} / {lo:.4f}' for nm, (m_, lo) in model.success(Str, vai.unique(), dev).items()))
             if vll > best: best, bestep = vll, ep; torch.save(model.state_dict(), f'{a.out}/best.pt')
             if keep: torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), ep=ep, best=best, bestep=bestep, step=step), last + '.tmp'); os.replace(last + '.tmp', last)
         say(f'best epoch {bestep} val_ll {best:.4f}')

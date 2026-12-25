@@ -24,7 +24,7 @@ def vocab(st):
 
 def load(run, V):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32))), names=a.get('names', 'pos'), words=a.get('words', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32))), names=a.get('names', 'pos'), words=a.get('words', False), proper=a.get('proper', '')).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 
 def imgmap(f): return {int(k): int(v) for k, v in torch.load(D + 'react/' + f, weights_only=False).items()}
 
@@ -63,9 +63,10 @@ def ll(m, Sx, C, I, bs=512):
 
 _SG = {}
 def site_sets(m):
-    """(eval sites, bank sites) in the form the model reads: separate crops, or photo-pass states"""
+    """(eval sites, bank sites) in the form the model reads: separate crops, photo-pass states, or both"""
     if not m.grid: return Sev, B
-    g = 'crop' if m.grid == 'crop' else 'win'
+    g = m.grid if m.grid in ('crop', 'both') else 'win'
+    if g == 'both' and g not in _SG: _SG[g] = G.load_sites('eval', g), G.merge_sites(torch.load(OUT + 'bank_grid.pt', weights_only=False), B)
     if g not in _SG: _SG[g] = G.load_sites('eval', g), torch.load(OUT + ('bank_crop.pt' if g == 'crop' else 'bank_grid.pt'), weights_only=False)
     return _SG[g]
 
@@ -157,6 +158,11 @@ if part == 'coco':
     def rec(Sc, ci, S2=None):
         """t2i ranks from Sc, i2t ranks from S2 (default the same matrix)"""
         a = ranks(Sc, ci)[0]; b = ranks(Sc if S2 is None else S2, ci)[1]; r = [(x < k).float().mean().item() * 100 for x in (a, b) for k in (1, 5, 10)]; return dict(R=[round(x, 1) for x in r], rsum=round(sum(r), 1))
+    def save_ranks(run, ci, **pairs):
+        """rank of the right answer for every query of the test set -> ranks_<run>.pt {alone | fused: (t2i [captions], i2t [photos with captions]), t2i_photo, i2t_photo}; an existing file is kept"""
+        if os.path.exists(f'{OUT}ranks_{run}.pt'): return
+        r = {k: (ranks(t, ci)[0].cpu(), ranks(i, ci)[1].cpu()) for k, (t, i) in pairs.items()}
+        torch.save(dict(r, t2i_photo=ci.cpu(), i2t_photo=ci.unique().cpu()), f'{OUT}ranks_{run}.pt')
     CL = {}
     for s, (Sx, rows, (cs, tx, ci)) in sets.items():
         T = clip_text(tx); X = F.normalize(Sx['glob'][rows].float(), dim=-1).to(dev); gb = F.normalize(B['glob'][:1000].float(), dim=-1).to(dev)
@@ -174,6 +180,7 @@ if part == 'coco':
         w_ = (0, .1, .2, .3, .5, .75, 1., 1.5, 2., 3.); fv = {w: rec(cv_ + w * q['val'][1], sets['val'][2][2])['rsum'] for w in w_}; w = max(fv, key=fv.get); c = sets['test'][2][2]
         out[run] = dict(alone=rec(q['test'][0], c, q['test'][1]), alone_pmi=rec(q['test'][1], c), fused=rec(ct_ + w * q['test'][1], c), w=w, val_fused=fv[w], secs=round(time.time() - t0))
         print(run, json.dumps(out[run]), flush=True); json.dump(out, open(f'{OUT}coco_{args[0]}.json', 'w'), indent=1)
+        save_ranks(run, alone=(q['test'][0], q['test'][1]), fused=(ct_ + w * q['test'][1],) * 2, ci=c)
     print('DONE')
 
 if part == 'summary':
