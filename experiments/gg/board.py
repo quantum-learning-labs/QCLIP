@@ -24,7 +24,7 @@ def vocab(st):
 
 def load(run, V):
     a = json.loads(open(f'{R}{run}/log.txt').readline()[5:].replace("'", '"').replace('True', 'true').replace('False', 'false'))
-    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32))), names=a.get('names', 'pos')).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
+    m = G.GG(V, a['arm'], d=a['d'], noglobal=a.get('noglobal', False), excl=a.get('excl', False), geo=a.get('geo', False), grid=a.get('grid', ''), topk=int(os.environ.get('TOPK', a.get('topk', 32))), names=a.get('names', 'pos'), words=a.get('words', False)).to(dev); m.load_state_dict(torch.load(f'{R}{run}/best.pt', map_location=dev)); m.eval(); return m
 
 def imgmap(f): return {int(k): int(v) for k, v in torch.load(D + 'react/' + f, weights_only=False).items()}
 
@@ -65,8 +65,9 @@ _SG = {}
 def site_sets(m):
     """(eval sites, bank sites) in the form the model reads: separate crops, or photo-pass states"""
     if not m.grid: return Sev, B
-    if not _SG: _SG['eval'] = G.load_sites('eval', 'win'); _SG['bank'] = torch.load(OUT + 'bank_grid.pt', weights_only=False)
-    return _SG['eval'], _SG['bank']
+    g = 'crop' if m.grid == 'crop' else 'win'
+    if g not in _SG: _SG[g] = G.load_sites('eval', g), torch.load(OUT + ('bank_crop.pt' if g == 'crop' else 'bank_grid.pt'), weights_only=False)
+    return _SG[g]
 
 @torch.no_grad()
 def cross(m, Sx, rows, C, ib=20, cb=1000):
@@ -107,6 +108,11 @@ if part == 'cache_grid':   # the same 1000 + 1000 photos as bank.pt, photo-pass 
     u = torch.tensor([int(im[int(i)]) for i in tr['image_id'] if int(i) not in ex and int(i) in im]).unique(); bank = u[torch.randperm(len(u), generator=torch.Generator().manual_seed(0))[:1000]]; vi = [k for k, i in enumerate(va['image_id']) if int(i) not in ex and int(i) in im][:1000]
     rows = torch.cat([bank, torch.tensor([int(im[int(va['image_id'].iloc[k])]) for k in vi])]); full = G.load_sites('train', 'win'); old = torch.load(OUT + 'bank.pt', weights_only=False); assert old['val_df_rows'] == vi and torch.equal(old['mask'], full['mask'][rows])
     torch.save({k: full[k][rows].clone() for k in ('feat', 'geom', 'mask', 'glob', 'box', 'grid')}, OUT + 'bank_grid.pt'); print('BANK GRID DONE')
+
+if part == 'cache_crop':   # the same photos, every box encoded as its own picture
+    old = torch.load(OUT + 'bank.pt', weights_only=False); st = None; ex = set(json.load(open('out/gg/aro_overlap_coco_ids.json'))); im = torch.load(D + 'react/img_coco_train2017.pt', weights_only=False); tr = pickle.load(open(D + 'mscoco/processed/tn/train.pkl', 'rb')); va = pickle.load(open(D + 'mscoco/processed/tn/val_holdout.pkl', 'rb'))
+    u = torch.tensor([int(im[int(i)]) for i in tr['image_id'] if int(i) not in ex and int(i) in im]).unique(); bank = u[torch.randperm(len(u), generator=torch.Generator().manual_seed(0))[:1000]]; rows = torch.cat([bank, torch.tensor([int(im[int(va['image_id'].iloc[k])]) for k in old['val_df_rows']])]); full = G.load_sites('train', 'crop'); assert torch.equal(old['mask'], full['mask'][rows])
+    torch.save({k: full[k][rows].clone() for k in ('feat', 'geom', 'mask', 'glob', 'box')}, OUT + 'bank_crop.pt'); print('BANK CROP DONE')
 
 if part in ('text', 'coco'):
     st = pickle.load(open(G.ST, 'rb')); V = vocab(st); Sev = G.sites(D + 'react/graphs_eval.pt', D + 'react/crops_eval.pt'); B = torch.load(OUT + 'bank.pt', weights_only=False); bank = torch.arange(1000)
