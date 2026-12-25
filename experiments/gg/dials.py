@@ -9,6 +9,7 @@ without region text, once for retrieval and once for the attribute control; only
 
   dials.py cache          site features and captions of the val photos without region text -> out/gg/dials/val.pt
   dials.py run gd | g2    stored-number check, val grid, test readings -> val_<run>_<setting>.json, test_<run>_<setting>.pt
+  dials.py proper         F (pf runs, --proper fail) with its eps dial, against GD at its own best dial and at tau = 1 (needs run gd)
   dials.py swap           word tables of G2 and GD inside one pointer -> swap_*.pt
   dials.py summary        marks, paired photo-bootstrap intervals, swap table (CPU)
 Every finished file is skipped on a restart."""
@@ -25,6 +26,7 @@ OUT = 'out/gg/dials/'
 dev = Bo.dev = 'cuda' if torch.cuda.is_available() else 'cpu'
 GRID = {'tau': (.03, .1, .3, 1.), 'eps': (.02, .05, .1, .2, .5), 'lam': (.1, .2, .4, .7)}
 SETTINGS = {'today': {}, **{f'{k}{v:g}': {k: v} for k, vs in GRID.items() for v in vs}}
+PROPER = {n: v for n, v in SETTINGS.items() if n == 'today' or 'eps' in v}       # F has total probability 1 (tau = 1) by construction: only eps is left
 ATT = ('aro_att', 'sc_swap_atribute')
 FUSION = (0, .1, .2, .3, .5, .75, 1., 1.5, 2., 3.)                     # the weights tried by board.py
 STORED = {'g2': .558, 'gd': .663}                                      # ARO-Att control in the reports
@@ -111,6 +113,30 @@ class Reader:
         e = (T['base'][..., None] + (T['pot'][..., t] * on).sum(-1)).transpose(1, 2)
         c = self.centre(preds)[:, None, None] if self.tau else None
         return (words + self.role(e, c)) * on[:, 0, None, None]
+
+
+class ProperReader(Reader):
+    """F: words, predicates and role already have total probability 1 (gg.py --proper fail); the only dial left is eps"""
+
+    def set(self, tau=0., eps=0., lam=.05):
+        assert tau == 0 and lam == .05
+        self.tau, self.eps, self.lam = 0., eps, lam
+        return self
+
+    def floor(self, lp, low): return torch.logaddexp(lp + math.log(1 - self.eps), low + math.log(self.eps)) if self.eps else lp
+
+    def state(self, S, rows):
+        st, m = self.m.image_state(S, rows, dev), self.m
+        T = dict(m.tables(st['phi']), logpi=st['logpi'], valid=st['valid'])
+        for h in 'nmt': T[h] = self.floor(T[h], self.lp0[h])
+        T['base'] = torch.einsum('imd,de,ime->im', st['chi'], m.A, st['chi'])
+        T['pot'] = (torch.einsum('trd,imd->imtr', m.U, st['chi']).pow(2) * m.sg).sum(-1)
+        return T
+
+    def role(self, e, c):
+        """[sigmoid(eta_s) + sigmoid(-eta_o)] / 2"""
+        lr = torch.logaddexp(F.logsigmoid(e)[..., :, None], F.logsigmoid(-e)[..., None, :]) - math.log(2)
+        return self.floor(lr, torch.full_like(lr, -math.log(2)))
 
 
 class Swap:
@@ -211,6 +237,7 @@ class Data:
             crop = k == 'g2'
             self.S['test'][k] = g2_sites('eval') if crop else G.grid_sites('eval', ('box', 'glob'))
             self.S['bank'][k] = crops if crop else torch.load(Bo.OUT + 'bank_grid.pt', weights_only=False)
+        if 'gd' in fams: [v.update(pf=v['gd']) for v in self.S.values()]
         enc = lambda x: G.encode_all(x, self.V)
         IT = Bo.items(self.st)
         self.items = {k: (enc(IT[k][1]), enc(IT[k][2]), torch.tensor(IT[k][0])) for k in ATT}
@@ -227,6 +254,11 @@ class Data:
                      'test': torch.load(D + 'react/graphs_eval.pt', weights_only=False)['glob']}
 
     def reader(self, fam, s):
+        if fam == 'pf':
+            m = Bo.load(run_name(fam, s), self.V)
+            assert m.proper == 'fail'
+            for p in m.parameters(): p.requires_grad_(False)
+            return ProperReader(m)
         """model + mean of chi chi^T over the object sites of all val photos without region text"""
         m = Bo.load(run_name(fam, s), self.V); S = self.S['val'][fam]
         with torch.no_grad(): st = m.image_state(S, torch.arange(len(S['mask'])), dev)
@@ -316,7 +348,7 @@ def read_test(data, rd, fam, run, name):
     w = json.load(open(f'{OUT}val_{run}_{name}.json'))['w']; fuse = lambda k, w: ranks(*[data.C[k]['test'] + w * pmi] * 2, ci)
     out = dict(text=text, ci=ci.cpu(), alone=ranks(L, pmi, ci), fused=fuse('val', w), w=w, secs=time.time() - t1)
     if name == 'today':
-        old = json.load(open(f'{Bo.OUT}coco_{"g1" if fam == "g2" else fam}_e30d64_s0.json'))[run]
+        old = json.load(open(f'{Bo.OUT}coco_{run if fam == "pf" else "g1_e30d64_s0" if fam == "g2" else fam + "_e30d64_s0"}.json'))[run]
         wb = data.weight('board', data.scores(rd, fam, 'board')[1]); a, b = rsum(out['alone']), rsum(fuse('board', wb))
         say('CHECK', run, 'COCO5k alone now %.1f stored %.1f' % (a, old['alone']['rsum']),
             '| with CLIP now %.1f (w %s) stored %.1f (w %s)' % (b, wb, old['fused']['rsum'], old['w']))
@@ -327,12 +359,12 @@ def read_test(data, rd, fam, run, name):
         % (out['secs'], time.time() - t0, torch.cuda.max_memory_reserved() / 1e9))
 
 
-def choose(fam):
+def choose(fam, settings=SETTINGS):
     """{(claim, dial): setting} with the best 3-seed mean on val; the smallest value wins a tie, 'today' competes in every dial"""
-    val = {n: [json.load(open(f'{OUT}val_{run_name(fam, s)}_{n}.json')) for s in SEEDS] for n in SETTINGS}
+    val = {n: [json.load(open(f'{OUT}val_{run_name(fam, s)}_{n}.json')) for s in SEEDS] for n in settings}
     mean = lambda n, k: sum(x[k] for x in val[n]) / len(SEEDS); out = {}
     for claim in ('rsum', 'att'):
-        for dial in GRID: out[claim, dial] = max(['today'] + [f'{dial}{v:g}' for v in GRID[dial]], key=lambda n: mean(n, claim))
+        for dial in GRID: out[claim, dial] = max(['today'] + [n for v in GRID[dial] if (n := f'{dial}{v:g}') in settings], key=lambda n: mean(n, claim))
         out[claim, 'any'] = max((out[claim, d] for d in GRID), key=lambda n: mean(n, claim))
         out[claim, 'floor'] = max((out[claim, d] for d in ('eps', 'lam')), key=lambda n: mean(n, claim))
     return out, mean
@@ -348,6 +380,34 @@ def run(fam):
     pick = choose(fam)[0]; say('chosen on val', fam, {' '.join(k): v for k, v in pick.items()})
     for n in dict.fromkeys(pick.values()):
         for s in SEEDS: read_test(data, rd[s], fam, run_name(fam, s), n)
+
+
+def proper():
+    """the calibrated comparison of job 3 stage 1: every family gets its best dial from val, then one reading of the tests"""
+    data = Data(['gd']).clip(); rd = {s: data.reader('pf', s) for s in SEEDS}
+    for s in SEEDS:
+        for n in PROPER: read_val(data, rd[s], 'pf', run_name('pf', s), n)
+    pick = choose('pf', PROPER)[0]; say('chosen on val', 'pf', {' '.join(k): v for k, v in pick.items()})
+    for n in dict.fromkeys(['today', *pick.values()]):
+        for s in SEEDS: read_test(data, rd[s], 'pf', run_name('pf', s), n)
+    gd = choose('gd')[0]; ref = {s: data.reader('gd', s) for s in SEEDS}
+    for s in SEEDS: read_test(data, ref[s], 'gd', run_name('gd', s), 'tau1')
+    blind = [load(Bo.OUT + x) for x in sorted(os.listdir(Bo.OUT)) if x.startswith('text2_blind_e30_s')]
+    wrong, M = {k: torch.stack([b[k]['true'] for b in blind]).mean(0) < 0 for k in ATT}, {}
+    print(HEAD)
+    for fam, names in (('gd', ['today', 'tau1', *gd.values()]), ('pf', ['today', *pick.values()])):
+        for n in dict.fromkeys(names):
+            q = [load(f'{OUT}test_{run_name(fam, s)}_{n}.pt') for s in SEEDS]
+            M[fam, n] = dict(text_measures([x['text'] for x in q], wrong), rsum=rank_measure([x['alone'] for x in q], q[0]['ci']),
+                             fused=rank_measure([x['fused'] for x in q], q[0]['ci']))
+            show(f'{fam} {n}', {k: boot(v) for k, v in M[fam, n].items()})
+    need = {'rsum': -5, 'att': -.01}
+    for claim in ('rsum', 'att'):
+        a = pick[claim, 'any']
+        for label, b in (('best dial of each', gd[claim, 'any']), ('GD at tau = 1', 'tau1'), ('raw GD, raw F', 'today')):
+            x = 'today' if b == 'today' else a; r = {k: boot(minus(M['pf', x][k], M['gd', b][k])) for k in SHOW}
+            verdict = '' if label != 'best dial of each' else ' -> ' + ('PASS' if r[claim][0] >= need[claim] else 'MISS')
+            print(f'F ({x}) - GD ({b}) [{label}] {claim} {fmt(claim, r[claim])}{verdict} | ' + '  '.join(f'{k} {fmt(k, r[k])}' for k in ('rsum', 'fused', 'att', 'bal') if k != claim))
 
 
 def swap():
@@ -487,5 +547,5 @@ def swap_summary(wrong, out):
 
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
-    dict(cache=cache, run=run, swap=swap, summary=summary)[ARGS[0]](*ARGS[1:])
+    dict(cache=cache, run=run, swap=swap, proper=proper, summary=summary)[ARGS[0]](*ARGS[1:])
     print('DIALS', *ARGS, 'DONE')
