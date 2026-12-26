@@ -1,0 +1,7 @@
+"""Robustness of arr_pairs_rel.py: the same direction pairs without photos of COCO train2017, by relation, and with one item per description.   -> out/gg/arr/pairs_rel2.json"""
+import os, sys, json, math; here = os.path.dirname(os.path.abspath(__file__)); src = open(os.path.join(here, 'arr_pairs_rel.py')).read(); sys.argv = ['arr_pairs_rel.py', 'model']; s = src[:src.index("if __name__ == '__main__':")]; assert s.count("note('CLIP B/32', good(P), t2i(P))") == 1; exec(compile(s, 'rel_prefix', 'exec')); cl = good(P)
+meta = {m['image_id']: m.get('coco_id') for m in json.load(open(D + 'vg/raw/image_data.json'))}; tr = {int(k) for k in torch.load(D + 'react/img_coco_train2017.pt', weights_only=False)}; seen = torch.tensor([bool(meta.get(i)) and meta[i] in tr for i in photos]); clean = ~(seen[a] | seen[b]); one = torch.zeros(len(J), dtype=torch.bool); first = {}
+for i, z in enumerate(J): first.setdefault(z['g'], i)
+one[list(first.values())] = True; Q = {}
+for n, m in dict(all=al, without_coco_train=clean, behind=torch.tensor([z['p'] == 'behind' for z in J]), under=torch.tensor([z['p'] == 'under' for z in J]), one_item_per_description=one).items(): Q[n] = dict(n=int(m.sum()), C256=ci95(u, m), CLIP=ci95(cl, m), diff=ci95(u - cl, m)); say(f'{n:26s} n {int(m.sum()):4d}  C256 {f3(Q[n]["C256"])}  CLIP {f3(Q[n]["CLIP"])}  difference %+.3f [%+.3f, %+.3f]' % tuple(Q[n]['diff']))
+json.dump(Q, open(OUT + 'pairs_rel2.json', 'w'), indent=1); print('REL2 DONE')

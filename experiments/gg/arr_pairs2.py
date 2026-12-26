@@ -1,0 +1,22 @@
+"""Why does arrangement evidence that is there (arr_pairs.py) not show up in retrieval?  Signal and noise on the natural swap pairs, paired comparison with CLIP and BLIP, and the same without photos of COCO train2017.
+ For photos a, b that both contain all four words, and captions x (true of a), y (true of b):
+   word gap         W[a] - W[b]: how much better the same words fit one of the two photos, read one by one.  An error-free reader of words has 0.
+   arrangement      ((L[a,x] - L[a,y]) + (L[b,y] - L[b,x])) / 2: evidence for the right pairing
+   arr_pairs2.py -> out/gg/arr/pairs2.json"""
+import os, sys, json, math; here = os.path.dirname(os.path.abspath(__file__)); src = open(os.path.join(here, 'arr_pairs.py')).read(); sys.argv = ['arr_pairs.py', 'model']; cut = src.index("R = {}\nif MODE == 'model':"); exec(compile(src[:cut], 'pairs_prefix', 'exec'))
+R, two = {}, math.log(2); P = {}; W1 = {}; sc = open(os.path.join(here, 'arr_score.py')).read()
+for seed in (0, 1, 2):
+    E = {'__name__': 'score', '__file__': os.path.join(here, 'arr_score.py')}; sys.argv = ['arr_score.py', str(seed)]; exec(compile(sc[:sc.index('n, md, _, tok, _ = data.enc')], 'score_prefix', 'exec'), E); X, G, data, rd = E['X'], E['G'], E['data'], E['rd']; aro = X.Bo.imgmap('img_aro.pt'); rows = torch.tensor([aro[i] for i in photos]); S = data.S['test']['c256']; C = G.encode_all([dict(nouns=[a, b], mods=[[c], [d]], frames=[]) for a, b, c, d in caps], data.V)
+    P[seed] = (X.cross(rd, S, rows, C) / two).cpu(); T = E['tables'](S, rows); W1[seed] = (sum(T[h][:, c.to(X.dev)] for h, c in ((0, C[0][:, 0]), (0, C[0][:, 1]), (1, C[1][:, 0, 0]), (1, C[1][:, 1, 0]))) / two).cpu()
+clip_ = (100 / two * F.normalize(data.glob['test'][rows].float().to(X.dev), dim=-1) @ X.Bo.clip_text(text).t()).cpu(); a, b, x, y = sw.T
+meta = {m['image_id']: m.get('coco_id') for m in json.load(open(D + 'vg/raw/image_data.json'))}; import pickle, zipfile as zf; tr = {int(k) for k in torch.load(D + 'react/img_coco_train2017.pt', weights_only=False)}; seen = torch.tensor([meta.get(i) in tr if meta.get(i) else False for i in photos]); clean = ~(seen[a] | seen[b]); say('photos also in COCO train2017:', int(seen.sum()), 'of', len(photos), '| swap items without them', int(clean.sum()))
+sig = lambda P: ((P[a, x] - P[a, y]) + (P[b, y] - P[b, x])) / 2; good = lambda P: win(sig(P), torch.zeros(len(a))); c256 = sum(good(P[s]) for s in P) / 3; R['C256 - CLIP, both ways'] = ci95(c256 - good(clip_), gi); say('C256 (mean of 3 seeds) minus CLIP B/32, both ways: %+.3f [%+.3f, %+.3f]' % tuple(R['C256 - CLIP, both ways']))
+def sub(v, m): u, g = torch.unique(gi[m], return_inverse=True); return ci95(v[m], g)
+R['clean'] = dict(C256=sub(c256, clean), CLIP=sub(good(clip_), clean), diff=sub(c256 - good(clip_), clean)); say('without COCO train photos: C256 ' + f3(R['clean']['C256']) + '  CLIP ' + f3(R['clean']['CLIP']) + '  difference %+.3f [%+.3f, %+.3f]' % tuple(R['clean']['diff']))
+sd = lambda v: (v * v).mean().sqrt().item(); sp = {s: ((P[s] + 0)[a, x] - P[s][b, x] + P[s][a, y] - P[s][b, y]) / 2 for s in P}
+R['C256 bits'] = dict(arrangement=sum(sig(P[s]).mean().item() for s in P) / 3, arrangement_size=sum(sig(P[s]).abs().mean().item() for s in P) / 3, word_gap=sum((W1[s][a, x] - W1[s][b, x]).abs().mean().item() for s in P) / 3, photo_gap_full=sum(v.abs().mean().item() for v in sp.values()) / 3); say('C256, bits: right pairing favoured by', '%.2f' % R['C256 bits']['arrangement'], '| its typical size %.2f' % R['C256 bits']['arrangement_size'], '| typical gap in word evidence between two photos that BOTH contain the words %.2f (one by one), %.2f (full model)' % (R['C256 bits']['word_gap'], R['C256 bits']['photo_gap_full']))
+# what photo-for-caption would be on these pairs if the word gap were smaller by a factor
+for f_ in (1., .5, .25, .1, 0.):
+    r = sum((win(sig(P[s]) + f_ * sp[s], torch.zeros(len(a))) + win(sig(P[s]) - f_ * sp[s], torch.zeros(len(a)))) / 2 for s in P) / 3; R[f'photo for caption, gap x {f_}'] = ci95(r, gi); say(f'photo for caption if the word gap were {f_:.2f} of what it is: ' + f3(R[f'photo for caption, gap x {f_}']))
+g_ = lambda P: ((P[a, x] - P[b, x] + P[a, y] - P[b, y]) / 2).abs().mean().item(); R['CLIP bits'] = dict(arrangement=sig(clip_).mean().item(), size=sig(clip_).abs().mean().item(), gap=g_(clip_)); say('CLIP B/32, bits: right pairing favoured by %.2f, size %.2f, photo gap %.2f' % tuple(R['CLIP bits'].values()))
+json.dump(R, open(OUT + 'pairs2.json', 'w'), indent=1); print('PAIRS2 DONE')
