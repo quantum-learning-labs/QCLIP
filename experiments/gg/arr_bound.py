@@ -1,0 +1,4 @@
+"""Theorem 1 in numbers, photo for caption: best(words + arrangement) - best(words) <= P(the caption's arrangement is not the one a words-only rule guesses).  For any rule, so also for GPT-2's guess and for the simple guess.  CPU; prints"""
+import torch, json, math, collections
+OUT = 'out/gg/arr/'; Z = torch.load(OUT + 'lm.pt', weights_only=False)['lp']; g = torch.load(OUT + 'guess.pt', weights_only=False); print('guess.pt', type(g).__name__, {k: (type(v).__name__, getattr(v, 'shape', None) or (len(v) if hasattr(v, '__len__') else v)) for k, v in g.items()} if isinstance(g, dict) else getattr(g, 'shape', None)); print('lm keys', collections.Counter(k for _, k in Z)); J = json.load(open(OUT + 'lm.json')); n = 24499
+for k in ('holder', 'direction', 'both'): q = J[k]; print(k, 'captions with the question', q['captions'], 'guess right', q['default_right'], '=> at most %.1f points at any k' % (100 * q['captions'] * (1 - q['default_right']) / n))
