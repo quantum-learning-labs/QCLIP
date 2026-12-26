@@ -1,10 +1,10 @@
 """Marks of job 2 (C64) and job 3 stage 1 (F) of reports/2026-12-25_gg_all_directions_plan.md.  CPU, reads stored scores only.     cmpM.py
 Intervals are 95%.  Attributes: photos resampled, seeds averaged (cmpX.py).  COCO5k: photo bootstrap of the stored ranks plus the seed spread.  Validation nats: seed spread only (no per-photo values are stored)."""
 import os, json, math, torch
-O, R = 'out/gg/board/', 'out/gg/runs/'; NAME = dict(g2='G2', gd='GD', c64='C64', pf='F', c128='C128', sreg='S'); ATT = ('aro_att', 'sc_swap_atribute')
+O, R = 'out/gg/board/', 'out/gg/runs/'; NAME = dict(g2='G2', gd='GD', c64='C64', pf='F', c128='C128', sreg='S', c256='C256'); ATT = ('aro_att', 'sc_swap_atribute')
 win = lambda d: (d > 0).float() + .5 * (d == 0).float()
 f = lambda t, n=3: f'%+.{n}f [%+.{n}f, %+.{n}f]' % tuple(t)
-runs = {p: [q for s in range(3) if os.path.exists(R + (q := f'{p}_e30d{128 if p == "c128" else 64}_s{s}') + '/results.json')] for p in NAME}
+runs = {p: [q for s in range(3) if os.path.exists(R + (q := f'{p}_e30d{dict(c128=128, c256=256).get(p, 64)}_s{s}') + '/results.json')] for p in NAME}
 print('finished runs', {NAME[p]: len(r) for p, r in runs.items()})
 if os.path.exists(R + 'PF_STOPPED.txt'): print(open(R + 'PF_STOPPED.txt').read().strip())
 

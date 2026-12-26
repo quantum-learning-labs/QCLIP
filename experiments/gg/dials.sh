@@ -10,7 +10,7 @@ for part in "$@"; do
   case $part in
     test) cache && $PY $E/test_dials.py ;;
     cache) cache ;;
-    gd|g2|c64|c128|sreg) cache && $PY $E/dials.py run $part ;;
+    gd|g2|c64|c128|c256|sreg) cache && $PY $E/dials.py run $part ;;
     swap|summary|proper|both) $PY $E/dials.py $part ;;
     *) echo "unknown part $part"; exit 2 ;;
   esac || { echo "DIALS.SH $part FAILED"; exit 1; }

@@ -31,8 +31,8 @@ ATT = ('aro_att', 'sc_swap_atribute')
 FUSION = (0, .1, .2, .3, .5, .75, 1., 1.5, 2., 3.)                     # the weights tried by board.py
 STORED = {'g2': .558, 'gd': .663}                                      # ARO-Att control in the reports
 g2_sites = lambda split: G.sites(f'{D}react/graphs_{split}.pt', f'{D}react/crops_{split}.pt')      # sites that G2 reads
-run_name = lambda fam, s: f'{fam}_e30d{128 if fam == "c128" else 64}_s{s}'
-BOTH = 'c64', 'c128', 'sreg'                                            # families that read both feature sets
+run_name = lambda fam, s: f'{fam}_e30d{dict(c128=128, c256=256).get(fam, 64)}_s{s}'
+BOTH = 'c64', 'c128', 'sreg', 'c256'                                            # families that read both feature sets
 say = lambda *x: print(time.strftime('%H:%M:%S'), *x, flush=True)
 
 
@@ -401,7 +401,7 @@ def both(new='c64'):
             show(f'{fam} {n}', {k: boot(v) for k, v in M[fam, n].items()})
     for claim in ('today', 'rsum', 'att'):
         n = {fam: 'today' if claim == 'today' else pick[fam][claim, 'any'] for fam in pick}
-        for a, b in [(a, b) for a in list(pick)[2:] for b in pick if b in ('g2', 'gd') or (b == 'c64' != a) or (a, b) == ('sreg', 'c128')]:
+        for a, b in [(a, b) for a in list(pick)[2:] for b in pick if b in ('g2', 'gd') or (b == 'c64' != a) or (a, b) in (('sreg', 'c128'), ('c256', 'c128'))]:
             r = {k: boot(minus(M[a, n[a]][k], M[b, n[b]][k])) for k in SHOW}
             print(f'{a} ({n[a]}) - {b} ({n[b]}) [dial for {claim}] ' + '  '.join(f'{k} {fmt(k, r[k])}' for k in ('rsum', 'fused', 'att', 'bal')))
 
