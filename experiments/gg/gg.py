@@ -163,7 +163,7 @@ def log_top(S):
 
 
 class GG(nn.Module):
-    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32, names='pos', words=False, proper=''):
+    def __init__(self, V, arm, d=32, r=4, lam=0.05, nemb=None, noglobal=False, excl=False, geo=False, grid='', topk=32, names='pos', words=False, proper='', mreg=''):
         super().__init__()
         self.arm, self.d, self.lam, self.noglobal, self.excl = arm, d, lam, noglobal, excl
         # names='content': two registers.  Words (nouns, modifiers, predicate choice) are measured on the content register only, the role layer on the position register only.  Then blank content gives every site the same
@@ -176,6 +176,9 @@ class GG(nn.Module):
         if grid == 'win':
             W = windows(); e = torch.arange(14) / 14; ov = lambda lo, hi: (torch.minimum(e + 1 / 14, hi[:, None]) - torch.maximum(e, lo[:, None])).clamp(min=0)
             w = (ov(W[:, 1], W[:, 3])[:, :, None] * ov(W[:, 0], W[:, 2])[:, None]).flatten(1); self.register_buffer('win_w', w / w.sum(-1, keepdim=True)); self.register_buffer('win_box', W); self.register_buffer('win_g', torch.cat([box_geom(W), torch.zeros(len(W), 1)], -1))
+        # mreg='photo': a second register of d numbers, prepared from the photo-pass features of the same site only; modifiers are measured on it, nouns and predicate words on the first one (which reads both sets).  st['phi'] = [first | second]
+        self.mreg = mreg; assert not mreg or (grid == 'both' and arm == 'gg' and names == 'pos' and not words and not proper and not excl)
+        if mreg: self.enc_m = nn.Linear(128 + 6, d); self.kind_m = nn.Parameter(torch.randn(2, d) * .1); self.phi_null_m = nn.Parameter(F.normalize(torch.randn(d), dim=0))
         self.enc = nn.Linear(fd + 6, d); self.kind = nn.Parameter(torch.randn(2, d) * .1)   # obj / global site-type offsets
         self.sal = nn.Linear(fd + 6, 1); self.null_logit = nn.Parameter(torch.zeros(()))
         self.phi_null = nn.Parameter(F.normalize(torch.randn(d), dim=0))
@@ -222,6 +225,9 @@ class GG(nn.Module):
         phi = self.enc(xn) + torch.cat([self.kind[1].expand(len(idx), 1, -1), self.kind[0].expand(len(idx), f.shape[1], -1)], 1)
         phi = torch.cat([self.phi_null.expand(len(idx), 1, -1), phi], 1)
         phi = F.normalize(phi, dim=-1)                                                                   # [I, M, d], M = 2 + NOBJ
+        if self.mreg:
+            pm = self.enc_m(x[..., 512:]) + torch.cat([self.kind_m[1].expand(len(idx), 1, -1), self.kind_m[0].expand(len(idx), f.shape[1], -1)], 1)
+            phi = torch.cat([phi, F.normalize(torch.cat([self.phi_null_m.expand(len(idx), 1, -1), pm], 1), dim=-1)], -1)
         valid = torch.cat([torch.ones(len(idx), 2, dtype=torch.bool, device=dev), mk], 1)
         if self.noglobal: valid[:, 1] = False                                                            # nouns must ground to boxes (or null)
         sal = torch.cat([self.null_logit.expand(len(idx), 1), self.sal(x).squeeze(-1)], 1)
@@ -230,6 +236,10 @@ class GG(nn.Module):
         if self.geo: st['chi'] = torch.cat([F.normalize(self.chi_null, dim=0).expand(len(idx), 1, -1), self.role_state(x)], 1)
         if self.excl: st['lx'] = self.log_excl(torch.cat([gg[:, None, :4], g[:, :, :4]], 1))
         return st
+
+    def reg(self, phi, nm):
+        """the register that word head nm measures"""
+        return phi if not self.mreg else phi[..., self.d:] if nm == 'm' else phi[..., :self.d]
 
     def role_state(self, x):
         """site inputs [..., 518] -> role-register state: from the box (cx, cy, w, h, log area) if geo, else the shared site state of an object"""
@@ -252,7 +262,7 @@ class GG(nn.Module):
         if self.proper: lp = self.fail_logp(phi, nm)[0]
         else:
             E = F.normalize(getattr(self, f'E_{nm}'), dim=-1)
-            born = (phi @ E.t()).pow(2)
+            born = (self.reg(phi, nm) @ E.t()).pow(2)
             lp = getattr(self, f'lp0_{nm}') + getattr(self, f'b_{nm}') + torch.log(self.lam + (1 - self.lam) * self.d * born)
             lp = torch.log_softmax(lp, -1)
         if null_first: lp = torch.cat([getattr(self, f'lp0_{nm}').expand_as(lp[..., :1, :]), lp[..., 1:, :]], -2)
@@ -298,7 +308,7 @@ class GG(nn.Module):
             r = self.b_m.exp() * (self.lam + (1 - self.lam) * self.d * (phi @ F.normalize(self.E_m, dim=-1).t()).pow(2)); T['gm'], T['zm'] = r.log(), (r @ self.wp.mod.exp().t()).log()     # [I, M, Vm], [I, M, Vn]
         if self.proper:   # the subject or the object site, each with probability 1/2, chooses the predicate word
             l = self.born_logp(phi, 't', False); T['t'] = torch.logaddexp(l[:, :, None], l[:, None]) - math.log(2); return T
-        born = (phi @ F.normalize(self.E_t, dim=-1).t()).pow(2)
+        born = (self.reg(phi, 't') @ F.normalize(self.E_t, dim=-1).t()).pow(2)
         if self.grid == 'win':   # pair head without the M x M x V table: the normaliser is linear in the two sites, sum_t w_t (lam + (1 - lam) d (b_a + b_b) / 2)
             w = (self.lp0_t + self.b_t).exp(); T['bt'], T['zt'] = born, self.lam * w.sum() / 2 + (1 - self.lam) * self.d * .5 * (born @ w); return T
         pair = .5 * (born[:, :, None] + born[:, None, :])
@@ -429,7 +439,7 @@ def main():
     ap.add_argument('--epochs', type=int, default=10); ap.add_argument('--lr', type=float, default=2e-3); ap.add_argument('--bs', type=int, default=128)
     ap.add_argument('--nobj', type=int, default=12); ap.add_argument('--noglobal', action='store_true'); ap.add_argument('--excl', action='store_true'); ap.add_argument('--geo', action='store_true')
     ap.add_argument('--grid', default='', choices=['', 'det', 'win', 'crop', 'both']); ap.add_argument('--topk', type=int, default=32); ap.add_argument('--names', default='pos', choices=['pos', 'content'])
-    ap.add_argument('--words', action='store_true'); ap.add_argument('--proper', default='', choices=['', 'fail'])      # word heads: '' post-selected | 'fail' total probability 1, a failed read emits p0
+    ap.add_argument('--words', action='store_true'); ap.add_argument('--proper', default='', choices=['', 'fail']); ap.add_argument('--mreg', default='', choices=['', 'photo'])      # word heads: '' post-selected | 'fail' total probability 1, a failed read emits p0
     ap.add_argument('--regions', default='none', choices=['none', 'whole', 'reduced'])      # VG region text: scored on the whole image | on the reduced scene
     ap.add_argument('--d', type=int, default=32); ap.add_argument('--smoke', action='store_true'); ap.add_argument('--eval_only', action='store_true')
     a = ap.parse_args()
@@ -461,7 +471,7 @@ def main():
     say(f'train captions {len(trc)} (images excluded for ARO overlap: {len(excl)}), val {len(vac)}; vocab n/m/t {len(V["n"])}/{len(V["m"])}/{len(V["t"])}')
     if a.smoke: trc, tri = trc[:20000], tri[:20000]; vac, vai = vac[:2000], vai[:2000]
     TR = encode_all(trc, V); VA = encode_all(vac, V)
-    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk, names=a.names, words=a.words, proper=a.proper)
+    model = GG(V, a.arm, d=a.d, noglobal=a.noglobal, excl=a.excl, geo=a.geo, grid=a.grid, topk=a.topk, names=a.names, words=a.words, proper=a.proper, mreg=a.mreg)
     if a.words: model.wp.load_state_dict(torch.load('out/gg/prior.pt'))
     model.to(dev); assert not (a.grid in ('crop', 'both') and a.names == 'content'); assert a.names == 'pos' or a.geo; assert not (a.grid and a.names == 'content') or model.cell.abs().sum() > 0; assert not a.grid or (a.arm == 'gg' and not a.excl and a.regions != 'reduced')
     say('params', sum(p.numel() for p in model.parameters() if p.requires_grad))

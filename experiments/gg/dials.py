@@ -31,7 +31,8 @@ ATT = ('aro_att', 'sc_swap_atribute')
 FUSION = (0, .1, .2, .3, .5, .75, 1., 1.5, 2., 3.)                     # the weights tried by board.py
 STORED = {'g2': .558, 'gd': .663}                                      # ARO-Att control in the reports
 g2_sites = lambda split: G.sites(f'{D}react/graphs_{split}.pt', f'{D}react/crops_{split}.pt')      # sites that G2 reads
-run_name = lambda fam, s: f'{fam}_e30d64_s{s}'
+run_name = lambda fam, s: f'{fam}_e30d{128 if fam == "c128" else 64}_s{s}'
+BOTH = 'c64', 'c128', 'sreg'                                            # families that read both feature sets
 say = lambda *x: print(time.strftime('%H:%M:%S'), *x, flush=True)
 
 
@@ -92,9 +93,9 @@ class Reader:
         st, m = self.m.image_state(S, rows, dev), self.m
         T = dict(logpi=st['logpi'], valid=st['valid'])
         for h in 'nm':
-            T[h] = self.read(h, (st['phi'] @ self.E[h].t()).pow(2))
+            T[h] = self.read(h, (self.m.reg(st['phi'], h) @ self.E[h].t()).pow(2))
             T[h][:, 0] = self.lp0[h]                                                                # null site
-        b = (st['phi'] @ self.E['t'].t()).pow(2)
+        b = (self.m.reg(st['phi'], 't') @ self.E['t'].t()).pow(2)
         T['t'] = self.read('t', .5 * (b[:, :, None] + b[:, None]))
         T['base'] = torch.einsum('imd,de,ime->im', st['chi'], m.A, st['chi'])
         T['pot'] = (torch.einsum('trd,imd->imtr', m.U, st['chi']).pow(2) * m.sg).sum(-1)
@@ -232,8 +233,12 @@ class Data:
     def __init__(self, fams):
         self.st = pickle.load(open(G.ST, 'rb')); self.V = Bo.vocab(self.st)
         val, crops = torch.load(OUT + 'val.pt', weights_only=False), torch.load(Bo.OUT + 'bank.pt', weights_only=False)
-        self.S = {'test': {}, 'val': {k: val[k] for k in fams}, 'bank': {}}
+        self.S = {'test': {}, 'val': {k: val[k] for k in fams if k not in BOTH}, 'bank': {}}
         for k in fams:
+            if k in BOTH:                                                                         # both feature sets of the same boxes
+                self.S['val'][k] = G.merge_sites(val['gd'], val['g2'])
+                self.S['test'][k], self.S['bank'][k] = G.load_sites('eval', 'both'), G.merge_sites(torch.load(Bo.OUT + 'bank_grid.pt', weights_only=False), crops)
+                continue
             crop = k == 'g2'
             self.S['test'][k] = g2_sites('eval') if crop else G.grid_sites('eval', ('box', 'glob'))
             self.S['bank'][k] = crops if crop else torch.load(Bo.OUT + 'bank_grid.pt', weights_only=False)
@@ -254,12 +259,12 @@ class Data:
                      'test': torch.load(D + 'react/graphs_eval.pt', weights_only=False)['glob']}
 
     def reader(self, fam, s):
+        """model + mean of chi chi^T over the object sites of all val photos without region text (F needs no mean)"""
         if fam == 'pf':
             m = Bo.load(run_name(fam, s), self.V)
             assert m.proper == 'fail'
             for p in m.parameters(): p.requires_grad_(False)
             return ProperReader(m)
-        """model + mean of chi chi^T over the object sites of all val photos without region text"""
         m = Bo.load(run_name(fam, s), self.V); S = self.S['val'][fam]
         with torch.no_grad(): st = m.image_state(S, torch.arange(len(S['mask'])), dev)
         chi = st['chi'][:, 2:][st['valid'][:, 2:]]
@@ -348,7 +353,7 @@ def read_test(data, rd, fam, run, name):
     w = json.load(open(f'{OUT}val_{run}_{name}.json'))['w']; fuse = lambda k, w: ranks(*[data.C[k]['test'] + w * pmi] * 2, ci)
     out = dict(text=text, ci=ci.cpu(), alone=ranks(L, pmi, ci), fused=fuse('val', w), w=w, secs=time.time() - t1)
     if name == 'today':
-        old = json.load(open(f'{Bo.OUT}coco_{run if fam == "pf" else "g1_e30d64_s0" if fam == "g2" else fam + "_e30d64_s0"}.json'))[run]
+        old = json.load(open(f'{Bo.OUT}coco_{run if fam in ("pf", *BOTH) else "g1_e30d64_s0" if fam == "g2" else fam + "_e30d64_s0"}.json'))[run]
         wb = data.weight('board', data.scores(rd, fam, 'board')[1]); a, b = rsum(out['alone']), rsum(fuse('board', wb))
         say('CHECK', run, 'COCO5k alone now %.1f stored %.1f' % (a, old['alone']['rsum']),
             '| with CLIP now %.1f (w %s) stored %.1f (w %s)' % (b, wb, old['fused']['rsum'], old['w']))
@@ -371,7 +376,8 @@ def choose(fam, settings=SETTINGS):
 
 
 def run(fam):
-    check_stored(fam); data = Data([fam]).clip(); say('val swaps', len(data.val_swap[2]), 'val captions', len(data.sets['val'][2]))
+    if fam in STORED: check_stored(fam)
+    data = Data([fam]).clip(); say('val swaps', len(data.val_swap[2]), 'val captions', len(data.sets['val'][2]))
     rd = {s: data.reader(fam, s) for s in SEEDS}
     for s in SEEDS:
         read_val(data, rd[s], fam, run_name(fam, s), 'today'); read_test(data, rd[s], fam, run_name(fam, s), 'today')
@@ -380,6 +386,24 @@ def run(fam):
     pick = choose(fam)[0]; say('chosen on val', fam, {' '.join(k): v for k, v in pick.items()})
     for n in dict.fromkeys(pick.values()):
         for s in SEEDS: read_test(data, rd[s], fam, run_name(fam, s), n)
+
+
+def both(new='c64'):
+    """a model on both feature sets with its dials against G2 and GD (and C64), each at its own best dial from val (needs their runs)"""
+    blind = [load(Bo.OUT + x) for x in sorted(os.listdir(Bo.OUT)) if x.startswith('text2_blind_e30_s')]
+    wrong, M = {k: torch.stack([b[k]['true'] for b in blind]).mean(0) < 0 for k in ATT}, {}
+    pick = {fam: choose(fam)[0] for fam in dict.fromkeys(('g2', 'gd', 'c64') + (BOTH if new == 'all' else (new,)))}; print(HEAD)
+    for fam in pick:
+        for n in dict.fromkeys(['today', *pick[fam].values()]):
+            q = [load(f'{OUT}test_{run_name(fam, s)}_{n}.pt') for s in SEEDS]
+            M[fam, n] = dict(text_measures([x['text'] for x in q], wrong), rsum=rank_measure([x['alone'] for x in q], q[0]['ci']),
+                             fused=rank_measure([x['fused'] for x in q], q[0]['ci']))
+            show(f'{fam} {n}', {k: boot(v) for k, v in M[fam, n].items()})
+    for claim in ('today', 'rsum', 'att'):
+        n = {fam: 'today' if claim == 'today' else pick[fam][claim, 'any'] for fam in pick}
+        for a, b in [(a, b) for a in list(pick)[2:] for b in pick if b in ('g2', 'gd') or (b == 'c64' != a) or (a, b) == ('sreg', 'c128')]:
+            r = {k: boot(minus(M[a, n[a]][k], M[b, n[b]][k])) for k in SHOW}
+            print(f'{a} ({n[a]}) - {b} ({n[b]}) [dial for {claim}] ' + '  '.join(f'{k} {fmt(k, r[k])}' for k in ('rsum', 'fused', 'att', 'bal')))
 
 
 def proper():
@@ -547,5 +571,5 @@ def swap_summary(wrong, out):
 
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
-    dict(cache=cache, run=run, swap=swap, proper=proper, summary=summary)[ARGS[0]](*ARGS[1:])
+    dict(cache=cache, run=run, swap=swap, proper=proper, both=both, summary=summary)[ARGS[0]](*ARGS[1:])
     print('DIALS', *ARGS, 'DONE')

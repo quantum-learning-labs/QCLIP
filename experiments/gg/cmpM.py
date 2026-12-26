@@ -1,10 +1,10 @@
 """Marks of job 2 (C64) and job 3 stage 1 (F) of reports/2026-12-25_gg_all_directions_plan.md.  CPU, reads stored scores only.     cmpM.py
 Intervals are 95%.  Attributes: photos resampled, seeds averaged (cmpX.py).  COCO5k: photo bootstrap of the stored ranks plus the seed spread.  Validation nats: seed spread only (no per-photo values are stored)."""
 import os, json, math, torch
-O, R = 'out/gg/board/', 'out/gg/runs/'; NAME = dict(g2='G2', gd='GD', c64='C64', pf='F'); ATT = ('aro_att', 'sc_swap_atribute')
+O, R = 'out/gg/board/', 'out/gg/runs/'; NAME = dict(g2='G2', gd='GD', c64='C64', pf='F', c128='C128', sreg='S'); ATT = ('aro_att', 'sc_swap_atribute')
 win = lambda d: (d > 0).float() + .5 * (d == 0).float()
 f = lambda t, n=3: f'%+.{n}f [%+.{n}f, %+.{n}f]' % tuple(t)
-runs = {p: [f'{p}_e30d64_s{s}' for s in range(3) if os.path.exists(f'{R}{p}_e30d64_s{s}/results.json')] for p in NAME}
+runs = {p: [q for s in range(3) if os.path.exists(R + (q := f'{p}_e30d{128 if p == "c128" else 64}_s{s}') + '/results.json')] for p in NAME}
 print('finished runs', {NAME[p]: len(r) for p, r in runs.items()})
 if os.path.exists(R + 'PF_STOPPED.txt'): print(open(R + 'PF_STOPPED.txt').read().strip())
 
@@ -15,9 +15,9 @@ def resample(x, photo, seed, n=4000):
     s, c = torch.zeros(len(u)).index_add_(0, inv, x), torch.zeros(len(u)).index_add_(0, inv, torch.ones(len(x)))
     for _ in range(n // 200): j = torch.randint(len(u), (200, len(u)), generator=g); out.append(s[j].sum(1) / c[j].sum(1))
     return torch.cat(out)
-def interval(parts, seed=1):
+def interval(parts, seed=1, q=.025):
     """mean of several item means [(x, photo)]: every part is resampled on its own (different photo sets or different items)"""
-    b = sum(resample(x, i, seed + k) for k, (x, i) in enumerate(parts)) / len(parts); return sum(x.mean().item() for x, _ in parts) / len(parts), b.quantile(.025).item(), b.quantile(.975).item()
+    b = sum(resample(x, i, seed + k) for k, (x, i) in enumerate(parts)) / len(parts); return sum(x.mean().item() for x, _ in parts) / len(parts), b.quantile(q).item(), b.quantile(1 - q).item()
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ attributes
@@ -34,7 +34,7 @@ for p in have:
 OLD = dict(g2=(.558, .583, .568), gd=(.663, .663, .644))      # reported before this plan
 for p, o in OLD.items(): assert all(abs(CT[p][k].mean().item() - x) < .0006 for k, x in zip(ATT, o)) and abs(sum(x.mean().item() for x, _ in halves(lambda k: CT[p][k])) / 4 - o[2]) < .0006, f'{p} does not reproduce the reported controls'
 print('  (G2 and GD reproduce the reported .558/.583/.568 and .663/.663/.644)')
-def d_att(a, b): return interval([(CT[a][k] - CT[b][k], IMG[k]) for k in ATT])
+def d_att(a, b, q=.025): return interval([(CT[a][k] - CT[b][k], IMG[k]) for k in ATT], q=q)
 def d_bal(a, b): return interval(halves(lambda k: CT[a][k] - CT[b][k]), seed=11)
 
 
@@ -86,4 +86,10 @@ if 'pf' in have and 'pf' in scored:
     print('\nJOB 3 STAGE 1, F.  PROVISIONAL: raw scores on both sides; the plan asks for the same calibration rule (stage 0 dials), and F has a floor built in (failed read -> default word) that raw GD lacks'); (co, e), a, v = d_coco('pf', 'gd', 'alone'), d_att('pf', 'gd'), d_val('pf', 'gd')
     verdict('pf', [mark('validation nats F - GD >= -.30', f(v), v[0] >= -.30), mark('COCO5k alone F - GD >= -5', f(co, 1) + ' ' + e, co[0] >= -5), mark('attributes F - GD >= -.01', f(a), a[0] >= -.01)])
     print('  reported only: balanced control F - GD', f(d_bal('pf', 'gd')), '| with CLIP F - GD', f(d_coco('pf', 'gd', 'fused')[0], 1))
+for p in ('c128', 'sreg'):      # follow-up of job 2: two tries at the same marks, so (a) uses a 97.5% interval (two-sided .025)
+    if p in have and p in scored:
+        n = NAME[p]; print(f'\nJOB 2 FOLLOW-UP, {n}'); (co, e), a, b = d_coco(p, 'g2', 'alone'), d_att(p, 'gd', .0125), d_bal(p, 'gd')
+        verdict(p, [mark(f'(a) attributes {n} - GD, lower limit (97.5% interval) > -.025', f(a), a[1] > -.025), mark(f'(b) COCO5k alone {n} - G2, lower limit > -6', f(co, 1) + ' ' + e, co[1] > -6, co[1]), mark(f'guard: balanced control {n} - GD > -.025', f(b), b[0] > -.025)])
+        print(f'  reported only: attributes {n} - C64', f(d_att(p, 'c64')), f'| COCO5k alone {n} - C64', f(d_coco(p, 'c64', 'alone')[0], 1), f'| with CLIP {n} - C64', f(d_coco(p, 'c64', 'fused')[0], 1), f'| nats {n} - C64', f(d_val(p, 'c64')))
+if {'c128', 'sreg'} <= set(have): a = d_att('sreg', 'c128'); mark('split, not size: attributes S - C128, lower limit > 0', f(a), a[1] > 0)
 print('CMPM DONE')
