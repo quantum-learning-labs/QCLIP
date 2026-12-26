@@ -1,0 +1,15 @@
+"""How many facts of the natural pairs did C256 read in training?  Its region text covers 38,997 COCO train2017 photos; a pair photo (Visual Genome id) can be one of them.   CPU; -> out/gg/arr/leak.json"""
+import collections, json, os, pickle, sys, torch
+sys.path.insert(0, 'experiments/gg'); import structure as ST; ST.set_lemmas(json.load(open('out/gg/lemmas.json'))); D = '/cs/research/pplv/comp_bridge/qclip/data/'; OUT = 'out/gg/arr/'; R = {}
+COL = {'grey': 'gray', 'golden': 'gold'}; meta = {m['image_id']: m.get('coco_id') for m in json.load(open(D + 'vg/raw/image_data.json'))}; tr = {int(k): int(torch.as_tensor(v).flatten()[0]) for k, v in torch.load(D + 'react/img_coco_train2017.pt', weights_only=False).items()}; rg = pickle.load(open('out/gg/reg/regions.pkl', 'rb')); by = collections.defaultdict(list); [by[i].append(s) for i, s, _ in rg]; row = lambda i: tr.get(meta.get(i) or -1)
+norm = lambda n: ST.lem(n, 'n'); FL = {'in front of': 'behind', 'above': 'under', 'over': 'under', 'on top of': 'under', 'below': 'under', 'beneath': 'under', 'underneath': 'under'}
+def said(i, n, c): return any(norm(x) == n and any(COL.get(w, w) == c for w in ms) for s in by.get(row(i), ()) for x, ms in zip(s['nouns'], s['mods']))
+def rel(i, a, p, b):
+    for s in by.get(row(i), ()):
+        for x, q, y in s['frames']:
+            u, v = norm(s['nouns'][x]), norm(s['nouns'][y])
+            if q in ('in front of', 'above', 'over', 'on top of', 'front', 'in front'): u, v = v, u
+            if {u, v} == {a, b}: return True
+    return False
+I = json.load(open(OUT + 'pairs_items.json'))['swap']; F = {(x[k], n, c) for x in I for k, cs in (('a', x['c']), ('b', x['c'][::-1])) for n, c in zip(x['n'], cs)}; s = [row(i) is not None for i, _, _ in F]; r = [row(i) in by for i, _, _ in F]; w = [said(*f) for f in F]; print(f'colour facts {len(F)}: photo in COCO train2017 {sum(s) / len(F):.2f}, with region text {sum(r) / len(F):.2f}, this very fact in the region text {sum(w) / len(F):.2f}'); it = [any(said(x[k], n, c) for k, cs in (('a', x['c']), ('b', x['c'][::-1])) for n, c in zip(x['n'], cs)) for x in I]; print(f'   pairs with at least one of the four facts read in training: {sum(it) / len(I):.2f}'); R['colour'] = dict(photo_in_train=sum(s) / len(F), region_text=sum(r) / len(F), fact=sum(w) / len(F), pairs=sum(it) / len(I), items=it)
+J = json.load(open(OUT + 'pairs_rel_items.json'))['items']; F = {(x[k], *(x['n'] if k == 'a' else x['n'][::-1]), x['p']) for x in J for k in 'ab'}; r = [row(f[0]) in by for f in F]; w = [rel(i, a, p, b) for i, a, b, p in F]; it = [any(rel(x[k], *(x['n'][0], x['p'], x['n'][1])) for k in 'ab') for x in J]; print(f'direction facts {len(F)}: photo with region text {sum(r) / len(F):.2f}, the two nouns joined by some relation there {sum(w) / len(F):.2f}; pairs with at least one {sum(it) / len(J):.2f}'); R['direction'] = dict(region_text=sum(r) / len(F), fact=sum(w) / len(F), pairs=sum(it) / len(J), items=it); json.dump(R, open(OUT + 'leak.json', 'w')); print('LEAK DONE')
