@@ -4,7 +4,7 @@ Photos: 9,500 training + 500 held-out photos of mask.py's fixed lists, + the 831
 import sys, os, io, time, zlib, zipfile, threading, collections, numpy as np, torch, torch.nn.functional as F
 from concurrent.futures import ThreadPoolExecutor; from PIL import Image; from transformers import SamModel
 O, R = sys.argv[1:3]; lim = int(sys.argv[3]) if len(sys.argv) > 3 else None; os.makedirs(O, exist_ok=True); dev = 'cuda'; GGD = '/cs/research/pplv/comp_bridge/qclip_wt/gg/'; TOP = 60
-D = torch.load(GGD + 'out/gg/mask/items.pt', weights_only=False); test = sorted(set(D['old']['row'].tolist())); rows = test + D['held'][:500] + D['train'][:9500]; assert len(set(rows)) == len(rows) == 10000 + len(test); coco = {int(r): int(c) for c, r in torch.load(GGD + 'data/react/img_coco_train2017.pt', weights_only=False).items()}
+D = torch.load(GGD + 'out/gg/mask/items.pt', weights_only=False); test = sorted(set(D['old']['row'].tolist())); rows = test + D['held'][:500] + D['train'][:9500]; assert len(set(rows)) == len(rows) == 10000 + len(test); rows = sorted(set(D['select']['row'].tolist())) if os.environ.get('SET') == 'select' else rows; coco = {int(r): int(c) for c, r in torch.load(GGD + 'data/react/img_coco_train2017.pt', weights_only=False).items()}
 M = SamModel.from_pretrained(f'{R}/sam-vit-huge').to(dev).eval(); loc = threading.local(); mu, sd = torch.tensor([123.675, 116.28, 103.53], device=dev), torch.tensor([58.395, 57.12, 57.375], device=dev); e = (torch.arange(32, device=dev) + .5) / 32; GR = torch.stack(torch.meshgrid(e, e, indexing='xy'), -1).reshape(-1, 2)
 def photo(r):
     if not hasattr(loc, 'z'): loc.z = zipfile.ZipFile(GGD + 'data/mscoco/raw/images/train2017.zip')

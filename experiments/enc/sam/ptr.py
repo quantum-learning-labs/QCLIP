@@ -31,10 +31,10 @@ class Pointer(K.Pointer):
 @torch.no_grad()
 def held(M, photos, D):
     """held-out phrases: share with the right region on top, share with a right region at all"""
-    M.eval(); K.BATCH = 100; h, c = [], []
+    M.eval(); B0, K.BATCH = K.BATCH, 100; h, c = [], []
     for raw, det, k, n, box in K.batches(photos, D, D['held']):
         S, _, b = M.scores(*K.to_gpu(raw, det), k.to(dev), n.to(dev)); y = K.close(box.to(dev), None, b) & (S > K.NEG / 2); h.append(y.gather(1, S.argmax(1)[:, None])[:, 0].float()); c.append(y.any(1).float())
-    K.BATCH = 192; return torch.cat(h).mean().item(), torch.cat(c).mean().item()
+    K.BATCH = B0; return torch.cat(h).mean().item(), torch.cat(c).mean().item()
 def train(arm, seed, photos, D, epochs=30, limit=None):
     torch.manual_seed(seed); M, rng, t0 = Pointer(D['nouns'], arm).to(dev), random.Random(seed), time.time(); steps = len(D['train']) // K.BATCH; opt = torch.optim.AdamW(M.parameters(), 2e-3, weight_decay=1e-3); sch = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=epochs * steps); best = (-1, 0, None, 0)
     for e in range(epochs):
@@ -73,10 +73,11 @@ def summary():
         for ref in ('GD', 'det', 'win', 'R0', 'R2d'):
             for f in ('both', 'one'): d = ci(m(ch, rule, f) - m(ref, rule, f)); print(f'  [{rule}] {ch} - {ref}, {f}: {d[0]:+.3f} [{d[1]:+.3f}, {d[2]:+.3f}]' + ((' <- PRIMARY, needs +.100 and lower limit > 0: ' + ('PASS' if d[0] >= .1 and d[1] > 0 else 'FAIL')) if (rule, ref, f) == ('best', 'GD', 'both') else ''))
     print('SUMMARY DONE')
-if cmd == 'run': run(args); print('PTR DONE')
-elif cmd == 'smoke':
-    keep = data
-    def data():
-        D = keep(); have = set().union(*(torch.load(f, weights_only=False).keys() for f in glob.glob(REGS + '/part_*.pt'))); D['train'], D['held'] = [r for r in D['train'] if r in have], [r for r in D['held'] if r in have]; print('smoke photos', len(D['train']), len(D['held'])); return D
-    run([f'{a}:0' for a in ('det', 'win', 'sam', 'samm')], limit=2)
-else: summary()
+if __name__ == '__main__':
+    if cmd == 'run': run(args); print('PTR DONE')
+    elif cmd == 'smoke':
+        keep = data
+        def data():
+            D = keep(); have = set().union(*(torch.load(f, weights_only=False).keys() for f in glob.glob(REGS + '/part_*.pt'))); D['train'], D['held'] = [r for r in D['train'] if r in have], [r for r in D['held'] if r in have]; print('smoke photos', len(D['train']), len(D['held'])); return D
+        run([f'{a}:0' for a in ('det', 'win', 'sam', 'samm')], limit=2)
+    else: summary()
