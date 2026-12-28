@@ -1,6 +1,6 @@
 """Joint pointer for relations (reports/2026-12-28_joint_pointer.md).  joint.py <regs> <out> prep | run <arm:seed>... | summary      arms I C J Jx"""
 import sys, os, json, zipfile, pickle, collections, random, time, torch, torch.nn as nn, torch.nn.functional as F
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import ptr; from ptr import K, dev, L; K.FEATS = os.environ['ENC_FEATS']; OUT = ptr.OUT; DATA = OUT + '/rel.pt'
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import ptr; from ptr import K, dev, L; K.FEATS = os.environ['ENC_FEATS']; OUT = ptr.OUT; DATA = os.environ.get('REL', OUT + '/rel.pt')
 def prep():
     import gg as G
     D = ptr.data(); st = pickle.load(open(G.ST, 'rb')); cn, ct = collections.Counter(), collections.Counter()
@@ -61,6 +61,8 @@ def test(M, d, t):
     return {k: torch.cat(x).float().cpu() for k, x in o.items()}
 def run(jobs, EP=12, BS=1024):
     d = torch.load(DATA); g = lambda t: {k: x.to(dev) for k, x in t.items()}; d = {k: g(x) if isinstance(x, dict) else x.to(dev) if torch.is_tensor(x) else x for k, x in d.items()}; t = d['train']; ok = torch.cat([(lambda r: r[0].any(1) & r[1].any(1))(right(d['B'][t['i'][j]], d['V'][t['i'][j]], t['box'][j])) for j in torch.arange(len(t['i']), device=dev).split(4096)]).nonzero().flatten(); print('training relations', len(t['i']), 'with regions for both', len(ok), 'held', len(d['held']['i']), flush=True)
+    nph = int(os.environ.get('PHOTOS', 9500))
+    if nph < 9500: keep = torch.tensor(sorted(ptr.data()['train'][:nph]), device=dev); n0 = len(ok); ok = ok[torch.isin(t['row'][ok], keep)]; EP = round(EP * (n0 // BS) / (len(ok) // BS)); print(nph, 'photos', len(ok), 'relations', EP, 'epochs')
     for a, sd in (j.split(':') for j in jobs):
         f = f'{OUT}/{a}_s{sd}.pt'
         if os.path.exists(f): print('have', f); continue
