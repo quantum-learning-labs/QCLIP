@@ -1,0 +1,9 @@
+"""COCO5k and natural pairs for the contrastively trained C256 (vgx_ctr.py), with the scoring code of C256.   vgx_ctr_score.py <ft|scratch> <seeds>   -> out/gg/vgx/{ctr_<init>.json, cells/ctr_<init>_s<seed>.pt}"""
+import json, os, sys, torch
+INIT, SEEDS = sys.argv[1], [int(x) for x in sys.argv[2].split(',')]; here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here); O = 'out/gg/vgx/'; J = {s: json.load(open(f'out/gg/runs/ctr_{INIT}_s{s}/ctr.json')) for s in SEEDS}
+sys.argv = ['dials.py', 'none']; import dials as X; X.run_name = lambda fam, s: f'ctr_{INIT}_s{s}'; torch.set_grad_enabled(False)
+src = open(os.path.join(here, 'vgx_score.py')).read(); a = "rd = data.reader('c256', s).set(tau=.1)"; b = "keep(f'c256_s{s}'"; c = 'for s in range(3):\n        rd'; assert src.count(a) == 1 and src.count(b) == 1 and src.count(c) == 1 and src.count('if s == 0: W =') == 1
+src = src.replace(a, "rd = data.reader('c256', s).set(tau=TAU_[s]); COCO_(data, rd, s, X)").replace(b, "keep(f'ctr_{INIT_}_s{s}'").replace('if s == 0: W =', 'if False: W =').replace(c, 'for s in SEEDS_:\n        rd'); src = src[:src.index("if MODE == 'clip':")]; res = []
+def coco(data, rd, s, X):
+    L, P = data.scores(rd, 'c256', 'test'); P = P if J[s]['best'][3] == 'pmi' else L; r = X.recalls(X.ranks(P, P, data.sets['test'][4])); res.append(dict(rsum=sum(r), R=r, val=J[s]['best'][0], norm=J[s]['best'][3], step=J[s]['best'][1], tau=J[s]['best'][2], hist=[h[3] for h in J[s]['hist'] if h[2] == 'pmi'])); print(INIT, 'seed', s, 'COCO5k %.1f' % sum(r), J[s]['best'], flush=True); json.dump(res, open(f'{O}ctr_{INIT}.json', 'w'), indent=1)
+sys.argv = ['vgx_score.py', 'c256']; exec(compile(src, 'vgx_score_ctr', 'exec'), {'__name__': 'ctrscore', '__file__': os.path.join(here, 'vgx_score.py'), 'TAU_': {s: J[s]['best'][2] for s in SEEDS}, 'COCO_': coco, 'INIT_': INIT, 'SEEDS_': SEEDS}); print('CTR SCORE DONE')
