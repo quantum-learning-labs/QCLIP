@@ -12,7 +12,7 @@ if sys.argv[1] == 'merge':
     for k in ('grid', 'box', 'glob'): t = torch.zeros(len(r), *P[0][k].shape[1:], dtype=torch.float16); t[r] = torch.cat([p[k] for p in P]); o[k] = t
     torch.save(o, O + s + '.pt'); print('merged', {k: tuple(v.shape) for k, v in o.items()}); sys.exit()
 BASIS = sys.argv[1] == 'basis'; SIZE = sys.argv[1] == 'size'; split = 'train' if BASIS else sys.argv[2] if SIZE else sys.argv[1]; k_, n_ = (0, 1) if BASIS or SIZE else (int(x) for x in sys.argv[2:4]); G = torch.load(D + f'react/graphs_{split}.pt', map_location='cpu', weights_only=False); st, sc, bx = G['obj_start'], G['obj_score'], G['obj_box']; I = len(st) - 1; ds = G['dataset']; key = G['key']
-ZP = {'coco_train2017': 'mscoco/raw/images/train2017.zip', 'coco_val2017': 'mscoco/raw/images/val2017.zip', 'aro': 'aro/raw/images.zip', 'svo': 'svo-probes/raw/images.zip', 'winoground': 'winoground/raw/images.zip'}
+ZP = {'coco_train2017': 'mscoco/raw/images/train2017.zip', 'coco_val2017': 'mscoco/raw/images/val2017.zip', 'aro': 'aro/raw/images.zip', 'svo': 'svo-probes/raw/images.zip', 'winoground': 'winoground/raw/images.zip', 'vgx': 'vg/natural_pairs.zip'}
 dn = lambda r: ds[r] if not isinstance(ds, str) else ds; names = sorted({dn(r) for r in range(I)}); print('datasets', names, 'images', I, flush=True); NM = {}
 for d in names:
     NM[d] = {}

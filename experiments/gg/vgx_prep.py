@@ -1,0 +1,21 @@
+"""Features of the fresh natural-pairs photos, made by the SAME scripts as every other photo of the project.
+  vgx_prep.py clip     whole-photo CLIP B/32 (raw, as image_embeddings.pt) and B/16 (unit)     -> data/vg/natural_pairs_clip.pt, out/gg/vgx/clip16.pt
+  vgx_prep.py graphs   detector output -> data/react/graphs_vgx.pt (tools/tn/s7_react_graphs.py)
+  vgx_prep.py check    the 1,150 photos of the first test: new features against the stored ones; near-duplicates with COCO -> out/gg/vgx/drop.json"""
+import io, json, os, sys, threading, time, zipfile, torch, torch.nn.functional as F; from concurrent.futures import ThreadPoolExecutor
+MODE = sys.argv[1]; Z = 'data/vg/natural_pairs.zip'; O = 'out/gg/vgx/'; t0 = time.time()
+if MODE == 'clip':
+    import clip; from PIL import Image; names = [n for n in zipfile.ZipFile(Z).namelist() if n.endswith('.jpg')]; loc = threading.local(); torch.set_grad_enabled(False); m32, pp = clip.load('ViT-B/32', device='cuda'); m16, _ = clip.load('ViT-B/16', device='cuda'); m32.eval(), m16.eval(); a, b = [], []
+    def work(n):
+        if not hasattr(loc, 'z'): loc.z = zipfile.ZipFile(Z)
+        return pp(Image.open(io.BytesIO(loc.z.read(n))).convert('RGB'))
+    with ThreadPoolExecutor(8) as ex:
+        for s in range(0, len(names), 256): x = torch.stack(list(ex.map(work, names[s:s + 256]))).cuda().half(); a.append(m32.encode_image(x).float().cpu()); b.append(F.normalize(m16.encode_image(x).float(), dim=-1).cpu())
+    k = [int(n[:-4]) for n in names]; torch.save(dict(zip(k, torch.cat(a))), 'data/vg/natural_pairs_clip.pt'); torch.save(dict(zip(k, torch.cat(b))), O + 'clip16.pt'); print('photos', len(k), f'{time.time() - t0:.0f}s CLIP DONE')
+if MODE == 'graphs':
+    s = open('tools/tn/s7_react_graphs.py').read(); s = s[:s.index("make(['coco_train2017']")]; exec(compile(s, 'graphs_prefix', 'exec')); SRC['vgx'] = ('vg/natural_pairs.zip', 'vg/natural_pairs_clip.pt'); assert not os.path.exists('data/react/graphs_vgx.pt'); make(['vgx'], 'graphs_vgx.pt'); print('GRAPHS DONE')
+if MODE == 'check':
+    sys.path.insert(0, 'experiments/gg'); import gg as G; I = json.load(open(O + 'items.json')); mp = lambda f: {int(k): int(v) for k, v in torch.load(f'data/react/{f}.pt', weights_only=False).items()}; new, old = mp('img_vgx'), mp('img_aro'); r = torch.tensor([new[i] for i in I['old']]); q = torch.tensor([old[i] for i in I['old']]); A, B = G.load_sites('vgx', 'both'), G.load_sites('eval', 'both'); cos = lambda x, y: F.cosine_similarity(x.float(), y.float(), dim=-1)
+    ma, mb = A['mask'][r], B['mask'][q]; same = (ma == mb).all(1); box = same & ((A['box'][r] - B['box'][q]).abs().amax((1, 2)) < .01); print('photos', len(r), 'same number of boxes %.3f' % same.float().mean(), 'same boxes (within 1%%) %.3f' % box.float().mean()); print({k: 'mean cosine %.5f, 1%% quantile %.5f' % ((c := cos(A[k][r], B[k][q])).mean(), c.quantile(.01)) for k in ('glob', 'glob32')}); m = ma[box]; print({k: 'mean cosine %.5f, 1%% quantile %.5f' % ((c := cos(A[k][r][box][m], B[k][q][box][m])).mean(), c.quantile(.01)) for k in ('feat', 'feat32')})
+    T = torch.load('data/react/graphs_train.pt', map_location='cpu', weights_only=False, mmap=True)['glob'].float(); E = torch.load('data/react/graphs_eval.pt', map_location='cpu', weights_only=False, mmap=True); C = F.normalize(torch.cat([T, E['glob'][torch.tensor([d == 'coco_val2017' for d in E['dataset']])].float()]), dim=-1); g = {i: F.normalize(A['glob32'][new[i]].float(), dim=-1) for i in I['photos'] if i in new}; k = list(g); X = torch.stack([g[i] for i in k]); near = torch.cat([(x @ C.T).amax(1) for x in X.split(1024)])
+    drop = {i: v for i, v in zip(k, near.tolist()) if v >= .97}; twins = {f'{t} {n}': 1 for t in ('colour', 'direction') for n, x in enumerate(I[t]) if x['a'] in g and x['b'] in g and float(g[x['a']] @ g[x['b']]) >= .97}; miss = [i for i in I['photos'] if i not in new]; json.dump(dict(near_coco=drop, twins=list(twins), missing=miss), open(O + 'drop.json', 'w')); print('near COCO photos dropped', len(drop), 'pairs of twins', len(twins), 'photos missing', len(miss)); print({t: sum(x['a'] not in drop and x['b'] not in drop and x['a'] in g and x['b'] in g and f'{t} {n}' not in twins for n, x in enumerate(I[t])) for t in ('colour', 'direction')}, 'pairs left', f'{time.time() - t0:.0f}s CHECK DONE')
