@@ -1,0 +1,1 @@
+cd /cs/research/pplv/comp_bridge/qclip_wt/enc/experiments/enc/sam; export DEV=cpu STEPS=12 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=8; /cs/research/pplv/comp_bridge/.venv/bin/python comb.py run /tmp/tlimback_scale/comb.pt /tmp/tlimback_scale/smoke_Um Um C:0 J:0

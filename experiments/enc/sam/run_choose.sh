@@ -1,0 +1,3 @@
+# old items: choose U or Um; guard on the held-out photos (CPU)
+E=/cs/research/pplv/comp_bridge/qclip_wt/enc; cd $E/experiments/enc/sam; S=$E/out/enc/sam; export DEV=cpu PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 ENC_FEATS=/tmp/tlimback_enc/ REL=$S/joint/rel.pt OMP_NUM_THREADS=4; PY=/cs/research/pplv/comp_bridge/.venv/bin/python
+for d in V Vm U Um; do cp -n $S/joint/I_s?.pt $S/comb_$d/; $PY group.py $S/regs $S/comb_$d score sam,true > >(grep -E 'J - C|Error' | sed -u "s/^/[$d] /") 2>&1 & done; wait; $PY comb_marks.py choose; OMP_NUM_THREADS=16 $PY comb.py guard /tmp/tlimback_scale/comb.pt $S/weak_D2 $S/comb_U $S/comb_Um

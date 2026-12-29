@@ -2,7 +2,7 @@
   ptr.py <regs dir> <out> run <arm:seed>... | smoke | summary          arms det win sam samm"""
 import sys, os, glob, time, random, collections, torch, torch.nn.functional as F
 GG = '/cs/research/pplv/comp_bridge/qclip_wt/gg/'; sys.path.insert(0, GG + 'experiments/gg'); os.chdir(GG); import mask as K
-REGS, OUT, cmd, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]; os.makedirs(OUT, exist_ok=True); dev, L, NS, KS = 'cuda', K.L, 38, 12
+REGS, OUT, cmd, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]; os.makedirs(OUT, exist_ok=True); dev, L, NS, KS = os.environ.get('DEV', 'cuda'), K.L, 38, 12; K.dev = dev
 def data():
     D = torch.load(K.OUT + 'items.pt', weights_only=False); D['train'], D['held'] = D['train'][:9500], D['held'][:500]; return D
 class Photos(K.Photos):

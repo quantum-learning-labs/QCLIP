@@ -3,7 +3,7 @@ import os, sys, io, json, zipfile, collections, time, numpy as np, torch, torch.
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); E = os.path.abspath(HERE + '/../../..'); A = sys.argv[:]
 import joint as Jn; import ptr; from ptr import K, dev, L; import gg as G   # joint first: the gg folder has a joint.py too
 from PIL import Image
-O = A[2]; FR = os.environ.get('FRESH'); DATA = f'{E}/out/enc/sam/group' + ('_fresh.pt' if FR else '.pt'); D0 = ptr.data(); IT = json.load(open(FR or 'out/gg/vgx/group_items.json')); meta = {int(r['image_id']): r for r in json.load(open('data/vg/raw/image_data.json'))}
+O = A[2]; FR = os.environ.get('FRESH'); DATA = f'{E}/out/enc/sam/group' + (os.environ.get('GDATA', '_fresh.pt') if FR else '.pt'); D0 = ptr.data(); IT = json.load(open(FR or 'out/gg/vgx/group_items.json')); meta = {int(r['image_id']): r for r in json.load(open('data/vg/raw/image_data.json'))}
 imtr = {int(k): int(v) for k, v in torch.load('data/react/img_coco_train2017.pt', weights_only=False).items()}; bad = set(D0['train']) | set(D0['held']); crow = lambda i: imtr.get(int(meta[i]['coco_id'])) if meta[i].get('coco_id') else None
 IT = [x for x in IT if x['pool'] == 0]; n0 = len(IT); IT = [x for x in IT if crow(x['i']) not in bad]; ids = sorted({x['i'] for x in IT}); print('items', n0, 'kept', len(IT), 'photos', len(ids), flush=True)
 @torch.no_grad()
@@ -84,7 +84,7 @@ def score():
             r, w = torch.stack(r).mean(0), torch.stack(w).mean(0); Z[kind, a] = (r, w); print(f'{kind:5s}{a}: right {ci(r)[0][1:]} other photo {w.mean():.3f} right - other {ci(r - w)[0]} | all words known {ci(r - w, known)[0]} | mean |D| {sum(md) / 3:.2g}' + ''.join(f' | {nm} n {int(k.sum())}: right {r[k].mean():.3f} diff {ci(r - w, k)[0]}' for nm, k in KEEP.items()), flush=True)
     if FR:
         for t, a, b, need in (('MARK 1, J - C, needs +.15', 'J', 'C', .15), ('MARK 2, J - H, needs > 0', 'J', 'H', 0.), ('Jg - C', 'Jg', 'C', None), ('Ja - C', 'Ja', 'C', None), ('J - Jg', 'J', 'Jg', None)): q, m, lo = ci(Z['true', a][0] - Z['true', b][0]); print(f'{t}, labelled boxes: {q}', '' if need is None else 'PASS' if m >= need and lo > 0 else 'MISS', '| with detector boxes added:', ci(Z['mix', a][0] - Z['mix', b][0])[0])
-        torch.save((Z, KEEP), O + '/group_fresh.pt'); return print('FRESH DONE')
+        torch.save((Z, KEEP), O + '/group' + os.environ.get('GDATA', '_fresh.pt')); return print('FRESH DONE')
     if len(A) > 4:
         for kd in KINDS: print(f'J - C on {kd}:', ci(Z[kd, 'J'][0] - Z[kd, 'C'][0])[0], ''.join(f' | {nm}: {ci(Z[kd, "J"][0] - Z[kd, "C"][0], k)[0]}' for nm, k in KEEP.items()))
         torch.save((Z, KEEP), O + '/group_' + '_'.join(KINDS) + '.pt'); return print('WHY DONE')
