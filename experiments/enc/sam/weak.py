@@ -2,7 +2,7 @@
 import os, sys, json, pickle, collections, random, time, shutil, torch, torch.nn.functional as F
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); E = os.path.abspath(HERE + '/../../..'); A = sys.argv[:]
 import joint as Jn; import ptr; from ptr import K, dev, L; import gg as G
-S0 = E + '/out/enc/sam/'; DATA = S0 + os.environ.get('WEAK', 'weak.pt'); MR = 24
+S0 = E + '/out/enc/sam/'; DATA = os.path.join(S0, os.environ.get('WEAK', 'weak.pt')); MR = 24
 def iou(a, b): w = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1])); return w / max(1e-9, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w)
 def prep():
     D = ptr.data(); st = pickle.load(open(G.ST, 'rb')); cn, ct = collections.Counter(), collections.Counter(); d0 = torch.load(Jn.DATA, mmap=True)
@@ -67,12 +67,13 @@ def score(M, x, b, v, n, p, shared):
         T = T + f1 - ln[None, :, None]
     if shared: T = T - torch.einsum('bmd,qd->qbm', h, M.E(n[:, 0, 0])) - g[None]
     return torch.logsumexp(T.masked_fill(no[None], -1e4), 2) - ln[None]
-def run(kind, jobs, STEPS=3000, BS=256):
-    d = torch.load(DATA); X, B, V, tr = d['X'].to(dev), d['B'].to(dev), d['V'].to(dev), d['triple'].to(dev); f = d['f1'] if kind == 1 else d['f2']; O = S0 + os.environ.get('WOUT', f'weak{kind}'); os.makedirs(O, exist_ok=True); has = torch.zeros(len(X), len(tr), dtype=torch.bool, device=dev)
-    for i, q in enumerate(d['f1']): has[i, torch.tensor(q, device=dev)] = True
+def run(kind, jobs, STEPS=int(os.environ.get('STEPS', 3000)), BS=256):
+    EV = STEPS // 12
+    d = torch.load(DATA); X, B, V, tr = d['X'].to(dev), d['B'].to(dev), d['V'].to(dev), d['triple'].to(dev); f = d['f1'] if kind == 1 else d['f2']; O = S0 + os.environ.get('WOUT', f'weak{kind}'); os.makedirs(O, exist_ok=True); big = len(X) * len(tr) > 2e9; sets = [set(q) for q in f] if big else None; has = None if big else torch.zeros(len(X), len(tr), dtype=torch.bool, device=dev)
+    for i, q in enumerate([] if big else d['f1']): has[i, torch.tensor(q, device=dev, dtype=torch.long)] = True
     tri, hel = [i for i in range(d['ntr']) if f[i]], [i for i in range(d['ntr'], len(f)) if f[i]]; print('kind', kind, 'photos', len(tri), 'held', len(hel), flush=True); shutil.copy(A[2] + '/I_s0.pt', O + '/I_s0.pt'); [shutil.copy(f'{A[2]}/I_s{s}.pt', f'{O}/I_s{s}.pt') for s in (1, 2)]
     def loss(M, ix, rng):
-        t = torch.tensor([rng.choice(f[i]) for i in ix], device=dev).view(len(ix), kind); i = torch.tensor(ix, device=dev); q = tr[t]; s = score(M, X[i].float(), B[i], V[i], q[..., :2], q[..., 2:], kind == 2); same = has[i][:, t].all(2).T; eye = torch.eye(len(ix), dtype=torch.bool, device=dev); s = s.masked_fill(same & ~eye, -1e4); y = torch.arange(len(ix), device=dev)
+        t = torch.tensor([rng.choice(f[i]) for i in ix], device=dev).view(len(ix), kind); i = torch.tensor(ix, device=dev); q = tr[t]; s = score(M, X[i].float(), B[i], V[i], q[..., :2], q[..., 2:], kind == 2); same = torch.tensor([[a in sets[j] for j in ix] for a in t[:, 0].tolist()], device=dev) if big else has[i][:, t].all(2).T; eye = torch.eye(len(ix), dtype=torch.bool, device=dev); s = s.masked_fill(same & ~eye, -1e4); y = torch.arange(len(ix), device=dev)
         return (F.cross_entropy(s, y) + F.cross_entropy(s.T, y)) / 2, (s.argmax(1) == y).float().mean()
     for a, sd in (j.split(':') for j in jobs):
         fn = f'{O}/{a}_s{sd}.pt'
@@ -80,20 +81,25 @@ def run(kind, jobs, STEPS=3000, BS=256):
         torch.manual_seed(int(sd)); rng = random.Random(int(sd)); M = Jn.Joint(d['nn'], d['nt'], a).to(dev); opt = torch.optim.AdamW(M.parameters(), 1e-3, weight_decay=1e-2); sch = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=STEPS); best, t0, hist, tot = (1e9,), time.time(), [], 0.
         for k in range(STEPS):
             M.train(); l, _ = loss(M, rng.sample(tri, BS), rng); opt.zero_grad(); l.backward(); torch.nn.utils.clip_grad_norm_(M.parameters(), 5.); opt.step(); sch.step(); tot += l.item()
-            if k % 250 == 249:
+            if k % EV == EV - 1:
                 M.eval(); r2 = random.Random(0)
                 with torch.no_grad(): h = [loss(M, hel[q:q + BS] if q + BS <= len(hel) else hel[-BS:], r2) for q in (0, BS) for _ in range(4)]
                 hl = sum(x[0].item() for x in h) / len(h); hist.append(round(hl, 3)); acc = sum(x[1].item() for x in h) / len(h)
                 if hl < best[0]: best = (hl, k + 1, {q: x.clone() for q, x in M.state_dict().items()}, acc)
-                if k == 249: print(f'{a}:{sd} 250 steps {time.time() - t0:.0f}s loss {tot / 250:.3f} held {hl:.3f}', flush=True)
-                last, tot = tot / 250, 0.
+                if k == EV - 1: print(f'{a}:{sd} {EV} steps {time.time() - t0:.0f}s loss {tot / EV:.3f} held {hl:.3f}', flush=True)
+                last, tot = tot / EV, 0.
         print(f'W{kind} {a}:{sd} train {last:.3f} held {hist} best step {best[1]}, held-out photo found first {best[3]:.3f} {time.time() - t0:.0f}s', flush=True); K.save(dict(held=best[0], epoch=best[1], model=best[2]), fn)
 def marks():
     W_ = os.environ.get('CELLS'); W_ = [('VG facts, labelled regions', 'weak1')] + [(t, f'weak_{k}') for k, t in (('VA', 'VG facts, automatic regions'), ('CL', 'captions, labelled regions'), ('CA', 'captions, automatic regions'))] if W_ else [('W1', 'weak1'), ('W2', 'weak2'), ('boxes', 'joint')]
+    if os.environ.get('SCALE'): W_ = [('captions, 9,500 photos, labelled', 'weak_CL'), ('D1 captions, 9,500 photos, detector', 'weak_D1'), ('D2 captions, all photos, detector', 'weak_D2'), ('L2 captions, all labelled photos', 'weak_L2')]
+    if os.environ.get('WHY'): W_ = [('VG facts', 'weak1'), ('captions', 'weak_CL'), ('CG groundable captions', 'weak_CG'), ('VP VG facts, caption predicates', 'weak_VP'), ('V5 VG facts, random, as many as VP', 'weak_V5'), ('V2 VG facts, random, as many as CG', 'weak_V2')]
     n = 734; J = torch.randint(n, (10000, n), generator=torch.Generator().manual_seed(0)); Z = {k: torch.load(f'{S0}{o}/group_fresh.pt')[0] for k, o in W_}
     def ci(x): q = torch.cat([x[j].mean(1) for j in J.split(1000)]).quantile(torch.tensor([.025, .975]).double()); return x.mean().item(), q[0].item(), q[1].item()
     for kd in ('true', 'mix'):
         for w in Z: m = ci(Z[w][kd, 'J'][0] - Z[w][kd, 'C'][0]); print(f"WEAK {kd} {w}: C {Z[w][kd, 'C'][0].mean():.3f} J {Z[w][kd, 'J'][0].mean():.3f} geometry only {Z[w][kd, 'Jg'][0].mean():.3f} | J - C {m[0]:+.3f} [{m[1]:+.3f}, {m[2]:+.3f}]" + (f" <- MARK, needs +.05, lower > 0: {'PASS' if m[0] >= .05 and m[1] > 0 else 'MISS'}" if kd == 'true' and w != 'boxes' else ''))
+    if os.environ.get('WHY') or os.environ.get('SCALE'):
+        k = list(Z)
+        for a, b in ((2, 1), (3, 0)) if os.environ.get('SCALE') else ((4, 3), (5, 2)): m = ci((Z[k[a]]['true', 'J'][0] - Z[k[a]]['true', 'C'][0]) - (Z[k[b]]['true', 'J'][0] - Z[k[b]]['true', 'C'][0])); print(f'gain {k[a]} minus gain {k[b]}: {m[0]:+.3f} [{m[1]:+.3f}, {m[2]:+.3f}]')
     if 'W2' not in Z: return print('CELLS MARKED')
     m = ci(Z['W2']['true', 'J'][0] - Z['W1']['true', 'J'][0]); print('W2-J - W1-J: %+.3f [%+.3f, %+.3f]' % m); print('WEAK DONE')
 if __name__ == '__main__': dict(prep=prep, cells=cells, run=lambda: run(int(A[4]), A[5:]), marks=marks)[A[3]]()
