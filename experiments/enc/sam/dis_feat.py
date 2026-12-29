@@ -1,7 +1,7 @@
 """States of the stored SAM regions (cluster): dis_in.pt + dis_photos.zip -> dis_sam.pt"""
 import io, os, sys, zipfile, numpy as np, torch, torch.nn.functional as F; from PIL import Image; from concurrent.futures import ThreadPoolExecutor
 D, C = torch.load('dis_in.pt'), torch.load('../comb.pt', mmap=True); n = len(C['X']); pos = D['pos'] % n; q = C['B'][pos][:, :12]; print('detector boxes equal to comb.pt', torch.equal(q[D['dm']], D['det'].clamp(0, 1)[D['dm']])); assert torch.equal(q[D['dm']], D['det'].clamp(0, 1)[D['dm']])
-dev, L = 'cuda', 28; W = dict(dev=dev, torch=torch, F=F, sys=sys, np=np, Image=Image); exec('@torch.no_grad()\ndef feats' + open('group.py').read().split('@torch.no_grad()\ndef feats')[1].split('def prep')[0], W); import ast; s = open('mask.py').read(); [exec(ast.get_source_segment(s, x)) for x in ast.parse(s).body if getattr(x, 'name', '') in ('cut', 'profile')]
+dev, L = 'cuda', 28; W = dict(dev=dev, torch=torch, F=F, sys=sys, np=np, Image=Image); exec('@torch.no_grad()\ndef feats' + open('group.py').read().split('@torch.no_grad()\ndef feats')[1].split('def prep')[0], W); import ast; s = open('mask.py').read(); [exec(ast.get_source_segment(s, x), globals()) for x in ast.parse(s).body if getattr(x, 'name', '') in ('cut', 'profile')]
 class Pre:
     def __init__(s, p): s.d = {z: np.asarray(p.resize((z, z), Image.BICUBIC)) for z in (448, 392)}
     def resize(s, z, _): return s.d[z[0]]
