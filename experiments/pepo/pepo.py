@@ -4,7 +4,10 @@ geometric mixing), text = yanked tree (arm family T, primary) or Joint's fact ML
   pepo.py run <comb.pt> <cells.pt> <out> <arm:seed>...     training, same Task/loss/optimiser/selection as comb2.py cell Um
   pepo.py mi0 <cells.pt> [n]                                 neighbour MI at init on n real photos (step P0)
   pepo.py bench                                              forward/backward time and memory of two_point (GPU)
-Arms: T2 T1 T2G T2F T2F1 T2N T2X T2c T2S T1g  |  P2 P1 P2G P2F P2N P2X P2c P2S P1g  |  JC JCn JCC JCCn JCCtn JCt JCtn (Joint on cells)
+Arms: T2 T1 T2G T2F T2F1 T2N T2PS T2X T2c T2S T1g  |  P2 P1 P2G P2F P2N P2X P2c P2S P1g  |  JC JCn JCC JCCn JCCtn JCt JCtn (Joint on cells)
+      wf6 (M4b): T2N2 = T2 + object-vs-piece negative (theory_negatives P3), T2NR = T2 + same-photo noun-replacement negative (its control). Exact arm names only;
+      both need N2_PIECES=<n2pieces.pt> (n2pieces.py) and add N2_LAMBDA (1) * softplus(S_neg - S_pos), summed over the photos with a piece entry / batch size,
+      on the VG-fact task only (caption facts have no object node).  Every other arm is unchanged (bit-identical to bf7cfe04).
 Env: STEPS (9000) DEV QCHUNK (64) CKPT_ROWS (1) GRP (edges.pt) GRP_LAMBDA (.5) COMB_SRC (dir with joint.py, weak.py) MIX (G) TF32 (0)
      XC_DEV (device holding cells.pt X; default DEV: N x 64 x 256 fp16 = 3.5 GB at 108k rows; 'cpu' keeps it in host RAM)
      GATHER (select = index_select, default, accepted 31 Dec; index = v3a advanced indexing, bit-deterministic, +11% time)  BS (256)
@@ -228,7 +231,10 @@ def unclamp(G0):
 def parse_arm(arm):
     if arm.startswith('JC'): r = arm[2:]; return dict(kind='J', jarm='C' if 'C' in r else 'J', tree='t' in r, nodiag='n' in r)
     fam, D, r = arm[0], int(arm[1]), arm[2:]; assert fam in 'PT' and D in (1, 2), arm
-    assert not any(x in r for x in ('N2', 'NR', 'N1')), f'{arm}: T2N2 / T2NR are not implemented (wf5); the N1 arm is spelled T2N'
+    if r in ('N2', 'NR'):                                                                      # wf6: M4b arms, exact names T2N2 / T2NR only
+        assert fam == 'T' and D == 2, f'{arm}: the N2 / NR negatives exist only as T2N2 / T2NR'
+        return dict(kind='L', fam=fam, D=D, grp=False, filt=False, chi=1, neg=r, cnorm=False, perm=False, geo=False)
+    assert not any(x in r for x in ('N2', 'NR', 'N1')), f'{arm}: N2 / NR exist only as the exact arms T2N2 / T2NR (no combinations); the N1 arm is spelled T2N'
     ps = 'PS' in r; r = r.replace('PS', '')                                                   # wf5: predicate-swap negative (M4a control), not "P"+"S" (perm)
     assert set(r) <= set('GFNXcSg1'), f'{arm}: unknown suffix {r!r}'
     o = dict(kind='L', fam=fam, D=D, grp='G' in r, filt='F' in r, chi=1 if 'F1' in r or 'F' not in r else 2, neg='PS' if ps else 'N' if 'N' in r else 'X' if 'X' in r else '',
@@ -316,10 +322,13 @@ class PEPO(nn.Module):
         S = lt - math.log(P * (P - 1))
         if not aux: return S
         return S, dict(lat=lat, h=h, g=g, f1=f1, f2=f2, al=al, be=be, R=R, cbar=cb, clamp=(tot < 1e-30).float().mean() if cb is not None else torch.zeros(()))
-    def own_score(s, ax, n, p):
-        """score of one alternative fact per photo on its OWN photo (negatives N1 / X): n [B,2], p [B,4] -> [B]"""
+    def own_score(s, ax, n, p, omask=None):
+        """score of one alternative fact per photo on its OWN photo (negatives N1 / X): n [B,2], p [B,4] -> [B].
+        omask [B,P] bool (wf6, N2): the object's attachment is restricted to the True sites; the others are masked (weight 0), NOT renormalised,
+        so the score keeps the positive's normaliser log P(P-1) (theory P3, assumption A-N: kappa = 1).  None = the unchanged path."""
         q1, q2, al, be, R, _ = s.text(n, p); h, g = ax['h'], ax['g']; P = s.gs ** 2
         f1, f2 = torch.einsum('bmd,bd->bm', h, q1) + g, torch.einsum('bmd,bd->bm', h, q2) + g
+        if omask is not None: assert omask.shape == f2.shape and bool(omask.any(-1).all()), 'N2: empty object mask'; f2 = f2.masked_fill(~omask, -1e4)   # exp(-1e4 - M) = 0 exactly
         u = make_u(al, be, R); Kf = ax['lat']['Kh'].flatten(2); pi, pj = [x.to(Kf.device) for x in pair_order(s.gs)]; M = offdiag_max(f1, f2)
         Hs, Ho = (Kf * u.flatten(1)[:, None]).sum(-1), (Kf * u.transpose(1, 2).flatten(1)[:, None]).sum(-1)
         sel = lambda f, ix: f.index_select(1, ix) if GATHER == 'select' else f[:, ix]          # GATHER=index: v3a advanced indexing (bit-deterministic)
@@ -502,6 +511,54 @@ class Task:
         s.dev = torch.zeros(N, dtype=torch.bool) if dev_rows is None else torch.as_tensor(dev_rows, dtype=torch.bool).cpu(); assert len(s.dev) == N
         s.n_all = (len(s.tri), len(s.hel)); s.tri, s.hel = [i for i in s.tri if not s.dev[i]], [i for i in s.hel if not s.dev[i]]   # F1 (wf5): dev/test photos leave every loss
         s.n_drop = (s.n_all[0] - len(s.tri), s.n_all[1] - len(s.hel))
+        s.pieces = None                                                                         # wf6: (row, tid) -> [piece pairs [2, P] bool]; set by set_pieces
+    # ---- wf6: M4b negatives (T2N2, T2NR)
+    def set_pieces(s, PT, P):
+        """PT = n2pieces.pt (row, tid, piece [M, 2, 64]); keeps entries of rows in this task's photo sets whose tid is a fact of the row"""
+        assert PT['piece'].shape[-1] == P, f'piece table is for {PT["piece"].shape[-1]} cells, lattice has {P}'
+        assert not s.dev[PT['row'].long()].any(), 'F1: piece entries on dev rows'
+        use, s.pieces = set(s.tri) | set(s.hel), {}
+        for r_, t_, pc in zip(PT['row'].tolist(), PT['tid'].tolist(), PT['piece']):
+            if r_ in use:
+                assert t_ in s.sets[r_], f'piece entry ({r_}, {t_}) is not a fact of its row'
+                s.pieces.setdefault((r_, t_), []).append(pc)
+        cov = sum(sum((i, f) in s.pieces for f in s.f[i]) / len(s.f[i]) for i in s.tri) / max(1, len(s.tri))
+        s.n2_cov = cov; return cov
+    def _noun_freq(s):
+        if not hasattr(s, '_nf'):
+            c = {}
+            for i in s.tri:
+                for f in s.f[i]:
+                    for n_ in s.tr[f][:2].tolist(): c[n_] = c.get(n_, 0) + 1
+            s._nf = c; s._nf_sorted = sorted(c, key=lambda n_: (math.log(c[n_]), n_))
+        return s._nf
+    def nr_noun(s, i, n1, n2, rng2):
+        """T2NR: replacement for the object noun n2 of a fact on photo i: among the photo's OTHER nouns (both slots of its facts, not n1 / n2) the one
+        closest to n2 in log training frequency (ties: rng2); if the photo has none, one of the 10 corpus nouns closest in log frequency (rng2)"""
+        c = s._noun_freq(); lf = lambda n_: math.log(c.get(n_, 0) + 1); tgt = lf(n2)
+        cand = sorted({n_ for f in s.f[i] for n_ in s.tr[f][:2].tolist()} - {n1, n2})
+        if cand:
+            dmin = min(abs(lf(x) - tgt) for x in cand); return rng2.choice([x for x in cand if abs(lf(x) - tgt) == dmin])
+        pool = sorted((x for x in s._nf_sorted if x not in (n1, n2)), key=lambda x: (abs(lf(x) - tgt), x))[:10]
+        return rng2.choice(pool)
+    def n2_term(s, M, ax, Spos, t, q, ix, rng2):
+        """lambda * sum_j softplus(S_neg,j - S_pos,j) / B over the photos j whose sampled fact t_j has a piece entry (the binary N2 term of P3, same count for NR).
+        N2: S_neg = the same fact with the object attachment restricted to one strict piece of its panoptic segment (instance and piece drawn with rng2).
+        NR: S_neg = the fact with the object noun replaced (nr_noun), whole photo; skipped if that is a true fact of the photo."""
+        if s.pieces is None: return Spos.new_zeros(())                                          # caption task: no object node, no term
+        B, P, lam = len(ix), M.gs ** 2, float(os.environ.get('N2_LAMBDA', 1.)); has = [False] * B; om = torch.ones(B, P, dtype=torch.bool); alt = q.clone()
+        for j, (i, f) in enumerate(zip(ix, t)):
+            ent = s.pieces.get((i, f))
+            if ent is None: continue
+            if M.o['neg'] == 'N2': e = ent[rng2.randrange(len(ent))]; om[j] = e[rng2.randrange(2)]; has[j] = True
+            else:
+                n1, n2 = q[j, 0].item(), q[j, 1].item(); alt[j, 1] = s.nr_noun(i, n1, n2, rng2)
+                has[j] = s.lookup(tuple(alt[j].tolist())) not in s.sets[i]
+        hm = torch.tensor(has, device=Spos.device)
+        if not hm.any(): return Spos.new_zeros(())
+        Sn = M.own_score(ax, q[:, :2], q[:, 2:], om.to(Spos.device)) if M.o['neg'] == 'N2' else M.own_score(ax, alt[:, :2], alt[:, 2:])
+        s.n2_last = dict(n=int(hm.sum()), gap=(Sn - Spos)[hm].mean().item())                    # monitoring only
+        return lam * (F.softplus(Sn - Spos) * hm).sum() / B
     def lookup(s, key):
         if s.tid is None: s.tid = {tuple(r): k for k, r in enumerate(s.tr.tolist())}
         return s.tid.get(key, -1)
@@ -512,6 +569,9 @@ class Task:
         S, ax = M.score(z, q[:, :2], q[:, 2:], aux=True) if need else (M.score(z, q[:, :2], q[:, 2:]), None)
         same = torch.tensor([[a in s.sets[j] for j in ix] for a in t], device=dev); eye = torch.eye(len(ix), dtype=torch.bool, device=dev)
         S = S.masked_fill(same & ~eye, -1e4); y = torch.arange(len(ix), device=dev); ST = S.T
+        if need and M.o['neg'] in ('N2', 'NR'):                                                 # wf6 (M4b): binary term, own photo; positives' S unchanged
+            l = (F.cross_entropy(S, y) + F.cross_entropy(ST, y)) / 2 + s.n2_term(M, ax, S.diagonal(), t, q, ix, rng2)
+            return l
         if need and M.o['neg']:
             if M.o['neg'] == 'N': alt = torch.cat([q[:, 1:2], q[:, 0:1], q[:, 2:]], 1)              # N1: roles exchanged
             elif M.o['neg'] == 'PS':                                                             # PS (wf5): (n1, rho', n2), rho' from a random training fact (rng2), != rho
@@ -593,7 +653,7 @@ def code_md5():
     try: return hashlib.md5(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
     except OSError: return None
 
-RUN_ENV = ('STEPS', 'BS', 'GRP', 'GRP_LAMBDA', 'MIX', 'TF32', 'QCHUNK', 'GATHER', 'CKPT_ROWS', 'XC_DEV', 'COMB_SRC', 'KEEP')
+RUN_ENV = ('STEPS', 'BS', 'GRP', 'GRP_LAMBDA', 'MIX', 'TF32', 'QCHUNK', 'GATHER', 'CKPT_ROWS', 'XC_DEV', 'COMB_SRC', 'KEEP', 'N2_PIECES', 'N2_LAMBDA')
 
 def read_log(fn):
     """records of a run's .log.jsonl after resumes: the last record per step wins (steps after the last checkpoint are replayed identically), resume markers dropped"""
@@ -640,6 +700,10 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
     if os.environ.get('GRP'):
         e = torch.load(os.environ['GRP'], weights_only=False); assert len(e['y']) == N; grp = (e['y'].to(dev), e['w'].to(dev))
         if devm is not None: assert not (e['w'][devm].float() > 0).any(), 'F1: grouping targets on dev rows'
+    if any(not j.startswith('JC') and parse_arm(j.split(':')[0])['neg'] in ('N2', 'NR') for j in todo):           # wf6: M4b arms need the piece table
+        PF = os.environ.get('N2_PIECES'); assert PF, 'T2N2 / T2NR need N2_PIECES=<n2pieces.pt> (n2pieces.py)'
+        cov = T[1].set_pieces(torch.load(PF, weights_only=False), g * g)
+        print(f'[N2] piece table {PF}: {len(T[1].pieces)} (row, fact) keys on the VG-fact task; share of sampled VG facts with a piece {cov:.3f}; lambda {float(os.environ.get("N2_LAMBDA", 1.))}', flush=True)
     nstep_proc, test_sig = 0, os.environ.get('PEPO_TEST_SIGNAL_AFTER')                         # test hook: 'n:SIG' sends SIG to itself after n steps of this process
     for a, sd in (j.split(':') for j in todo):
         fn, ck = f'{O}/{a}_s{sd}.pt', f'{O}/{a}_s{sd}.ckpt.pt'
@@ -677,6 +741,7 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
                     if isinstance(M, PEPO) and (M.D == 2 or M.filt):
                         M.prodK = True; r3 = random.Random(0); rec['held_prodK'] = [sum(t.loss(M, ix, r3, XC, train=False).item() for ix in (t.hel[:BS], t.hel[-BS:]) for _ in range(4)) / 8 for t in T]; M.prodK = False
                     t0_ = T[0]; ix = t0_.hel[:16]; q = t0_.tr[torch.tensor([t0_.f[i][0] for i in ix])].to(dev); rec.update(diagnostics(M, cell_z(XC[cidx[torch.tensor(ix)].to(XC.device)].to(dev), g), q[:, :2], q[:, 2:]))
+                if isinstance(M, PEPO) and M.o['neg'] in ('N2', 'NR') and getattr(T[1], 'n2_last', None): rec['n2_last_batch'] = T[1].n2_last   # wf6: negatives used, mean S_neg - S_pos
                 logf.write(json.dumps(rec) + '\n'); logf.flush(); hist.append([round(x, 3) for x in h])
                 if sum(h) < best[0]: best = (sum(h), k + 1, {q_: x.detach().cpu().clone() for q_, x in M.state_dict().items()})
                 if k == EV - 1: print(f'{a}:{sd} {EV} steps {time.time() - t0:.0f}s loss {tot / EV:.3f} held {h}', flush=True)

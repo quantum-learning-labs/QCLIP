@@ -12,7 +12,7 @@ def check(name, cond, extra=''):
 check('parse T2PS', P.parse_arm('T2PS')['neg'] == 'PS' and not P.parse_arm('T2PS')['perm'])
 check('parse T2S still perm', P.parse_arm('T2S')['perm'] and P.parse_arm('T2S')['neg'] == '')
 check('parse T2N', P.parse_arm('T2N')['neg'] == 'N')
-for bad in ('T2N2', 'T2NR', 'T2N1', 'T2Q'):
+for bad in ('T2N1', 'T2Q', 'T1N2', 'T2N2G'):   # wf6: T2N2 / T2NR are now arms (test_wf6.py)
     try: P.parse_arm(bad); check(f'refuse {bad}', False)
     except AssertionError: check(f'refuse {bad}', True)
 
