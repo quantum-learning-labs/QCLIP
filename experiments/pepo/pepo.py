@@ -4,14 +4,18 @@ geometric mixing), text = yanked tree (arm family T, primary) or Joint's fact ML
   pepo.py run <comb.pt> <cells.pt> <out> <arm:seed>...     training, same Task/loss/optimiser/selection as comb2.py cell Um
   pepo.py mi0 <cells.pt> [n]                                 neighbour MI at init on n real photos (step P0)
   pepo.py bench                                              forward/backward time and memory of two_point (GPU)
-Arms: T2 T1 T2G T2F T2F1 T2N T2PS T2X T2c T2S T1g  |  P2 P1 P2G P2F P2N P2X P2c P2S P1g  |  JC JCn JCC JCCn JCCtn JCt JCtn (Joint on cells)
+Arms: T2 T1 T2G T2F T2F1 T2N T2PS T2X T2c T2S T1g T2D T1D  |  P2 P1 P2G P2F P2N P2X P2c P2S P1g  |  JC JCn JCC JCCn JCCtn JCt JCtn (Joint on cells)
       wf6 (M4b): T2N2 = T2 + object-vs-piece negative (theory_negatives P3), T2NR = T2 + same-photo noun-replacement negative (its control). Exact arm names only;
       both need N2_PIECES=<n2pieces.pt> (n2pieces.py) and add N2_LAMBDA (1) * softplus(S_neg - S_pos), summed over the photos with a piece entry / batch size,
       on the VG-fact task only (caption facts have no object node).  Every other arm is unchanged (bit-identical to bf7cfe04).
+      wf8 (collapse fix, addendum 31 Dec ~23:00): suffix D = decoupled per-cell readout field (T2D; T1D = T1 + the field).  Each cell m gets its own
+      positive weight w_m(i,o) = d^2 softmax(psi(z_m)) on the physical index of its INSERTION only (O^a -> w_m(a) O^a; the trace T, hence Z, every
+      environment and phi's copy / cut mixture are untouched).  psi is a separate MLP (260-128-d^2, last layer 0: w = 1 exactly at init), built after
+      every other module, so T2D's init equals T2's.  Lattice diagnostics (mi_*) stay on the bond network; *_w = with the field.  Every other arm is unchanged.
 Env: STEPS (9000) DEV QCHUNK (64) CKPT_ROWS (1) GRP (edges.pt) GRP_LAMBDA (.5) COMB_SRC (dir with joint.py, weak.py) MIX (G) TF32 (0)
      XC_DEV (device holding cells.pt X; default DEV: N x 64 x 256 fp16 = 3.5 GB at 108k rows; 'cpu' keeps it in host RAM)
      GATHER (select = index_select, default, accepted 31 Dec; index = v3a advanced indexing, bit-deterministic, +11% time)  BS (256)
-     Resume (wf4): CKPT_EVERY (500 steps) MAX_SEC (0 = no limit; >0: checkpoint and stop after this many seconds) STOP_EXIT (0).
+     Resume (wf4): CKPT_EVERY (500 steps) MAX_SEC (0 = no limit; >0: checkpoint and stop after this many seconds) STOP_EXIT (0).  STOP_AT (wf8; 0 = off): stop after that step.
      run() checkpoints {out}/{arm}_s{seed}.ckpt.pt atomically every CKPT_EVERY steps and on SIGTERM / SIGUSR1 / SIGXCPU / SIGINT, and resumes from it on start.
 """
 import os, sys, ast, math, json, time, random, signal, itertools, torch, torch.nn as nn, torch.nn.functional as F
@@ -236,11 +240,14 @@ def parse_arm(arm):
         return dict(kind='L', fam=fam, D=D, grp=False, filt=False, chi=1, neg=r, cnorm=False, perm=False, geo=False)
     assert not any(x in r for x in ('N2', 'NR', 'N1')), f'{arm}: N2 / NR exist only as the exact arms T2N2 / T2NR (no combinations); the N1 arm is spelled T2N'
     ps = 'PS' in r; r = r.replace('PS', '')                                                   # wf5: predicate-swap negative (M4a control), not "P"+"S" (perm)
+    fld = 'D' in r; r = r.replace('D', '')                                                    # wf8: decoupled per-cell readout field
     assert set(r) <= set('GFNXcSg1'), f'{arm}: unknown suffix {r!r}'
     o = dict(kind='L', fam=fam, D=D, grp='G' in r, filt='F' in r, chi=1 if 'F1' in r or 'F' not in r else 2, neg='PS' if ps else 'N' if 'N' in r else 'X' if 'X' in r else '',
              cnorm='c' in r, perm='S' in r, geo='g' in r)
     assert sum(map(bool, (ps, 'N' in r, 'X' in r))) <= 1, arm
     assert not (o['geo'] and D != 1) and not (o['neg'] and D != 2) and not (o['cnorm'] and D != 2), arm
+    if fld:                                                                                    # key only on field arms: old arms' dicts stay identical
+        assert not o['filt'], f'{arm}: the field is not defined for the filter arms (F)'; o['field'] = True
     return o
 
 class PEPO(nn.Module):
@@ -262,6 +269,8 @@ class PEPO(nn.Module):
         if s.filt: s.vin_raw = nn.Parameter(torch.zeros(d)); s.Fo_raw = nn.Parameter(torch.zeros(g * g, s.chi, s.chi, d))
         if o['geo']: s.pg = mlp(12, 128, 64); s.rg = mlp(384 if o['fam'] == 'P' else 128, 256, 64); nn.init.zeros_(s.rg[-1].weight); nn.init.zeros_(s.rg[-1].bias)
         if o['perm']: s.register_buffer('perm', torch.randperm(g * g, generator=torch.Generator().manual_seed(12345)))
+        if o.get('field'):                                                                     # wf8: LAST, so every other module draws the same init as the arm without D
+            s.psi = mlp(260, 128, d * d); nn.init.zeros_(s.psi[-1].weight); nn.init.zeros_(s.psi[-1].bias)
     # ---- image side
     def prep_z(s, z): return z[:, s.perm] if s.o['perm'] else z
     def site_A(s, z):
@@ -280,15 +289,32 @@ class PEPO(nn.Module):
             T = torch.einsum('i,bpiohkud,pxyo->bphxkyud', vin, A, Fo).reshape(B, P, D * chi, D * chi, D, D)
             O = torch.einsum('bpahkud,xy->bpahxkyud', A.flatten(2, 3), torch.eye(chi, device=A.device, dtype=A.dtype)).reshape(B, P, d * d, D * chi, D * chi, D, D)
         T, O = fold(T, O, s.gs, chi); return T, O, A, w
+    def field(s, z):
+        """wf8: per-cell readout weights w [B, P, d*d] = d^2 softmax(psi(z)) (mean 1 over the physical values; exactly 1 at init).  A scalar per cell
+        is left out on purpose: the pointer term g(z) already carries it."""
+        return (s.d * s.d) * s.psi(z).softmax(-1)
+    def sites_w(s, z):
+        """folded T, O with the readout field on the insertions (O^a at p -> w_p(a) O^a, T unchanged); = sites(z)[:2] for arms without the field"""
+        T, O = s.sites(z)[:2]
+        if s.o.get('field'): O = O * s.field(z)[:, :, :, None, None, None, None]
+        return T, O
     def k1(s, z):
         """D = 1, arm T: one-point marginals k(p, (i,o)) = A_p[i,o] / tr A_p  [B,P,d,d]"""
         A, _ = s.site_A(z); A = A.reshape(*A.shape[:4]); return A / A.diagonal(dim1=2, dim2=3).sum(-1)[..., None, None]
     def lattice(s, z):
         """photo state: K blocks (or the D=1 closed form), z already prepared"""
-        if s.D == 1 and not s.filt: k = s.k1(z); return dict(k=k, K1=k.flatten(2))
+        if s.D == 1 and not s.filt:
+            k = s.k1(z)
+            if not s.o.get('field'): return dict(k=k, K1=k.flatten(2))
+            wf = s.field(z); k = k * wf.view_as(k); return dict(k=k, K1=k.flatten(2), wf=wf)   # wf8, D = 1: T1 with x(p) = (w_p * k_p)
         T, O, A, w = s.sites(z); Kh, K1, logZ = two_point(T, O, s.gs, s.chi)
         if s.prodK: Kh = product_K(K1, s.gs)
-        return dict(Kh=Kh, K1=K1, logZ=logZ, A=A, w=w)
+        if not s.o.get('field'): return dict(Kh=Kh, K1=K1, logZ=logZ, A=A, w=w)
+        # wf8: the field enters only the insertions, so by multilinearity K(m,a;n,b) -> w_m(a) w_n(b) K(m,a;n,b) and K1(m,a) -> w_m(a) K1(m,a) exactly
+        # (= two_point(*sites_w(z)), checked against brute force in test_wf8).  Kh_bond / K1_bond: the bond network alone (MI diagnostics, smoke pass rule).
+        wf = s.field(z); pi, pj = [x.to(wf.device) for x in pair_order(s.gs)]
+        Kw = Kh * wf.index_select(1, pi)[:, :, :, None] * wf.index_select(1, pj)[:, :, None, :]
+        return dict(Kh=Kw, K1=K1 * wf, Kh_bond=Kh, K1_bond=K1, logZ=logZ, A=A, w=w, wf=wf)
     # ---- text side
     def text(s, n, p):
         """n [Q,2], p [Q,4] -> pointer vectors q1, q2 [Q,256]; alpha, beta [Q,d]; R [Q,d,d]; r1 (geometry) or None"""
@@ -337,7 +363,7 @@ class PEPO(nn.Module):
         return tot.clamp_min(1e-30).log() + M - math.log(P * (P - 1))
     def grouping_loss(s, Kh, y, w):
         """BCE of (MI - theta) / tau against soft same-segment targets on neighbour pairs (edges.pt order)"""
-        _, pos = edges(s.gs); mi = insertion_mi(Kh[:, pos.to(Kh.device)]).float(); logit = (mi - s.theta) / s.logtau.exp()
+        _, pos = edges(s.gs); mi = insertion_mi(Kh[:, pos.to(Kh.device)]).float(); logit = (mi - s.theta) / s.logtau.exp()   # callers pass the bond K
         return (w * F.binary_cross_entropy_with_logits(logit, y, reduction='none')).sum() / w.sum().clamp_min(1)
 
 def make_u(al, be, R):
@@ -497,9 +523,9 @@ def L_exact(M, z, n, p, a, c, prod=False):
         ms, mo = ws[:, k].amax(-1, keepdim=True), wo[:, k].amax(-1, keepdim=True); const = const + ms[:, 0] + mo[:, 0]
         facts.append(dict(al=al[:, k], be=be[:, k], R=R[:, k], ws=(ws[:, k] - ms).exp(), wo=(wo[:, k] - mo).exp()))
     if prod or (M.D == 1 and not M.filt):
-        K1 = M.lattice(z)['K1'] if not prod or M.D == 1 else two_point(*M.sites(z)[:2], M.gs, M.chi)[1]
+        K1 = M.lattice(z)['K1'] if not prod or M.D == 1 else two_point(*M.sites_w(z), M.gs, M.chi)[1]
         P = K1.shape[1]; T = K1.new_ones(I, P, 1, 1, 1, 1); O = K1.reshape(I, P, -1, 1, 1, 1, 1)
-    else: T, O = M.sites(z)[:2]
+    else: T, O = M.sites_w(z)                                                                 # wf8: field on the insertions (= sites(z)[:2] without D)
     return gf_raster(T, O, M.gs, facts).clamp_min(1e-300).log() + const
 
 # ------------------------------------------------------------------ training (comb2.py cell Um, unchanged rng stream)
@@ -587,7 +613,7 @@ class Task:
             ST = torch.cat([ST, M.own_score(ax, alt[:, :2], alt[:, 2:]).masked_fill(bad, -1e4)[:, None]], 1)
         l = (F.cross_entropy(S, y) + F.cross_entropy(ST, y)) / 2
         if need and M.o['grp'] and grp is not None:
-            yy, ww = grp; ri = torch.tensor(ix, device=dev); l = l + float(os.environ.get('GRP_LAMBDA', .5)) * M.grouping_loss(ax['lat']['Kh'], yy[ri].float(), ww[ri].float())   # edges.pt is indexed by comb row
+            yy, ww = grp; ri = torch.tensor(ix, device=dev); l = l + float(os.environ.get('GRP_LAMBDA', .5)) * M.grouping_loss(ax['lat'].get('Kh_bond', ax['lat']['Kh']), yy[ri].float(), ww[ri].float())   # edges.pt is indexed by comb row
         return l
 
 @torch.no_grad()
@@ -600,9 +626,11 @@ def diagnostics(M, z, n, p):
     A = lat.get('A')
     if A is not None: Af = A.reshape(*A.shape[:4], -1).sum(-1); out['offdiag'] = ((Af.sum((-1, -2)) - Af.diagonal(dim1=2, dim2=3).sum(-1)) / Af.sum((-1, -2))).mean().item()
     if 'Kh' in lat:
-        mi = insertion_mi(lat['Kh']); pi, pj = pair_order(g); dist = ((pi // g - pj // g).abs() + (pi % g - pj % g).abs())
+        mi = insertion_mi(lat.get('Kh_bond', lat['Kh'])); pi, pj = pair_order(g); dist = ((pi // g - pj // g).abs() + (pi % g - pj % g).abs())   # wf8: bond network
         out['mi_dist'] = {int(k): mi[:, dist == k].mean().item() for k in sorted(set(dist.tolist()))}
         _, pos = edges(g); nb = mi[:, pos].flatten(); out['mi_nbr_median'] = nb.median().item(); out['mi_nbr_q10'] = nb.quantile(.1).item()
+        if 'Kh_bond' in lat:                                                                    # wf8: MI as the score sees it (field on both insertions)
+            nbw = insertion_mi(lat['Kh'][:, pos]).flatten(); out['mi_nbr_median_w'] = nbw.median().item(); out['mi_nbr_q10_w'] = nbw.quantile(.1).item()
         u = make_u(ax['al'], ax['be'], ax['R']); Kf = lat['Kh'].flatten(2); Bq = min(len(u), z.shape[0])
         both = lambda Km, b: torch.cat([Km @ u[b].flatten(), Km @ u[b].T.flatten()])           # all ORDERED pairs: subject at pi then at pj (v3)
         C = torch.stack([both(Kf[b], b) for b in range(Bq)]); Cp = torch.stack([both(product_K(lat['K1'][b:b + 1], g)[0].flatten(1), b) for b in range(Bq)])
@@ -613,6 +641,10 @@ def diagnostics(M, z, n, p):
     if 'al' in ax:                                                                              # issue 4: Gamma reads the bond label only when alpha is not flat
         a = ax['al'] / ax['al'].sum(-1, keepdim=True); out['alpha_entropy'] = (-(a * a.clamp_min(1e-30).log()).sum(-1)).mean().item() / math.log(M.d)
     if W is not None: out['w_entropy'] = (-(W * W.clamp_min(1e-30).log()).sum(-1)).mean().item()
+    if 'wf' in lat:                                                                             # wf8: field sharpness (1 = flat) and per-cell spread of the copy share
+        pf = lat['wf'] / lat['wf'].sum(-1, keepdim=True); out['field_entropy'] = (-(pf * pf.clamp_min(1e-30).log()).sum(-1)).mean().item() / math.log(pf.shape[-1])
+        out['field_logw_sd'] = lat['wf'].log().std(-1).mean().item()
+        if W is not None: out['copy_share_cell_sd'] = W[..., :M.KG // 2].sum(-1).std(-1).mean().item()
     with torch.no_grad():                                                                       # copy generators' effective on/off log-contrast (flag 2)
         Om = CLAMP * torch.tanh(M.Om[:M.KG // 2] / CLAMP); cp = init_generators(2, M.d, M.D, 0., 0.)[0].to(Om.device) > -1
         out['copy_contrast'] = (Om[:, cp].mean() - Om[:, ~cp].mean()).item()
@@ -622,6 +654,7 @@ def diagnostics(M, z, n, p):
 CKPT_EVERY = int(os.environ.get('CKPT_EVERY', 500))      # steps between periodic checkpoints (also written on a stop request)
 MAX_SEC = float(os.environ.get('MAX_SEC', 0))            # >0: save and stop once this process has run this long (cluster h_rt jobs)
 STOP_EXIT = int(os.environ.get('STOP_EXIT', 0))          # exit code after a clean, resumable stop
+STOP_AT = int(os.environ.get('STOP_AT', 0))              # wf8: >0: checkpoint and stop once step STOP_AT is done (smokes on the real STEPS schedule); 0 = off
 T_START, _STOP = time.time(), []
 def _on_signal(signum, frame):
     """SIGTERM (pool shutdown / Windows switch), SIGUSR1 / SIGXCPU (SGE s_rt), SIGINT: finish the current step, checkpoint, exit cleanly"""
@@ -725,6 +758,8 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
             print(f'[resume] {a}:{sd} from step {k0} (best {best[0]:.4f} at {best[1]})', flush=True)
         else: print(a, sd, 'parameters', npar, flush=True)
         print(f'JOB START {a}:{sd} at {time.strftime("%Y-%m-%dT%H:%M:%S%z")} step {k0} host {os.uname()[1]} md5 {code_md5()}', flush=True)
+        if STOP_AT > 0 and k0 >= STOP_AT:                                                       # wf8: a relaunch of a finished smoke does nothing
+            print(f'RUN STOPPED {a}:{sd} already at step {k0} >= STOP_AT {STOP_AT}', flush=True); logf.close(); stf.close(); sys.exit(STOP_EXIT)
         def save_ckpt(step):
             logf.flush(); atomic_save(dict(arm=a, seed=int(sd), STEPS=STEPS, BS=BS, step=step, model=M.state_dict(), opt=opt.state_dict(), sch=sch.state_dict(),
                                        rng=rng.getstate(), rng2=rng2.getstate(), rng_state=rng_state(), best=best, hist=hist, tot=tot, last=last,
@@ -747,10 +782,10 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
                 if k == EV - 1: print(f'{a}:{sd} {EV} steps {time.time() - t0:.0f}s loss {tot / EV:.3f} held {h}', flush=True)
                 last, tot = tot / EV, 0.
             if test_sig and nstep_proc == int(test_sig.split(':')[0]): os.kill(os.getpid(), getattr(signal, 'SIG' + test_sig.split(':')[1]))
-            stop = _STOP or (MAX_SEC > 0 and time.time() - T_START > MAX_SEC)
+            stop = _STOP or (MAX_SEC > 0 and time.time() - T_START > MAX_SEC) or (STOP_AT > 0 and k + 1 >= STOP_AT)
             if (k + 1) % CKPT_EVERY == 0 or stop or k + 1 == STEPS: save_ckpt(k + 1)
             if stop:
-                why = _STOP[0] if _STOP else f'MAX_SEC {MAX_SEC:.0f}'; logf.close(); stf.close()
+                why = _STOP[0] if _STOP else f'STOP_AT {STOP_AT}' if STOP_AT > 0 and k + 1 >= STOP_AT else f'MAX_SEC {MAX_SEC:.0f}'; logf.close(); stf.close()
                 print(f'RUN STOPPED {a}:{sd} at step {k + 1}/{STEPS} ({why}); checkpoint {ck}; relaunch the same command to resume', flush=True); sys.exit(STOP_EXIT)
         print(f'PEPO {a}:{sd} train {last:.3f} held {hist[::3]} last {hist[-1] if hist else None} best step {best[1]} {time.time() - t0:.0f}s', flush=True)
         atomic_save(dict(held=best[0], epoch=best[1], model=best[2], arm=a, params=npar), fn)
