@@ -64,7 +64,22 @@ ap.add_argument('--vinit', type=float, default=0.01); ap.add_argument('--verb_lr
 ap.add_argument('--entpow', action='store_true')   # with --evalck: per-verb entangling power (linear entropy of rho_A on Haar / training product inputs), distance from the product input, verb-negative accuracy
 ap.add_argument('--evalck', default='')   # checkpoint: no training; test evaluation only -> <out>.json
 ap.add_argument('--fisher', default='')   # checkpoint: no training; per-word Jacobian ranks, data Fisher spectra, per-word train/val accuracy -> <out>.json
+# inductive-bias study (TN vs isometric TN vs VQC on the same SVO tree, --anc 0): generator family of the word tensors
+#   circuit   : qubit circuits (default; unchanged code path and RNG stream)
+#   iso       : unit noun vectors in C^DIM + unitary verb operator on C^DIM (x) C^DIM (QR with phase fix, or exp(iH))
+#   free      : unconstrained complex noun vectors + complex verb matrix (same bond dims, 2x the iso dof)
+#   free_real : unconstrained real noun vectors + real verb matrix (dof-matched to iso)
+ap.add_argument('--gen', default='circuit', choices=['circuit', 'iso', 'free', 'free_real'])
+ap.add_argument('--iso_param', default='qr', choices=['qr', 'exp'])   # qr: V = Q(A) (CPU, complex128, diag(R) phases removed); exp: V = matrix_exp(i (A + A^H)/2)
+ap.add_argument('--tn_init', default='haar', choices=['haar', 'near_id'])   # verb init for --gen != circuit: haar (rich) / identity + --vinit * noise (lazy, as the VQC's --vinit)
+ap.add_argument('--dump_items', action='store_true')   # test json: per-item margins on std and swap_full (raw, calibrated, prior, shuffled) for paired / kappa analyses
+ap.add_argument('--unitcheck', action='store_true')   # no training: unitarity / norm / realness / vmat-equality / gradient checks (on --evalck if given) -> <out>.json
+ap.add_argument('--vmat', type=int, default=0)   # circuit verbs: build each batch's unique verb unitaries once and apply them as 2^2NQ matrices (deep --Lverb); same function as circuit_apply
 args = ap.parse_args()
+assert args.gen == 'circuit' or not (args.anc or args.anc_noun or args.verbwire or args.roles or args.noun_ansatz == 'msp' or args.R > 1 or args.readout == 'discard'
+                                     or args.fisher or args.entpow or args.vinit_ent >= 0 or args.noun_alloc or args.verb_alloc or args.model == 'tn' or args.vmat), \
+    '--gen iso/free/free_real: plain SVO tree only (no ancillas, verb register, roles, msp, registers, discard, fisher, entpow, allocations, vmat)'
+assert not args.vmat or not (args.anc or args.verbwire or args.fisher or args.entpow or args.R > 1), '--vmat: plain circuit verbs only'
 torch.manual_seed(args.seed); np.random.seed(args.seed)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'; CD = torch.complex64
 
@@ -167,9 +182,34 @@ def msp_state(p):                                               # p [n, 2D-1]: D
         th = p[:, k0:k0 + 2 ** l]; k0 += 2 ** l; m = torch.stack([m * torch.cos(th / 2), m * torch.sin(th / 2)], -1).reshape(len(p), -1)
     return m.to(CD) * torch.exp(1j * p[:, k0:].to(CD))
 
+def verb_op(A, dt=CD):                                          # verb tensors [k, M, M(, 2)] -> operators [k, M, M] in dt (--gen != circuit)
+    if args.gen == 'free_real': return A.to(dt)
+    Ac = torch.view_as_complex(A.double().contiguous())
+    if args.gen == 'free': return Ac.to(dt)
+    if args.iso_param == 'exp': return torch.linalg.matrix_exp(0.5j * (Ac + Ac.conj().transpose(-1, -2))).to(dt)
+    Q, R = torch.linalg.qr(Ac.cpu())                             # CPU (CUDA cusolver is broken in these envs); complex128
+    d = torch.diagonal(R, dim1=-2, dim2=-1); Q = Q * (d / d.abs().clamp_min(1e-300)).unsqueeze(-2)   # Q diag(ph): unique QR with diag(R) > 0, smooth in A
+    return Q.to(A.device).to(dt)
+
 class SlotSVO(nn.Module):
     def __init__(s):
         super().__init__()
+        if args.gen != 'circuit':                               # new parameters only in this branch: the circuit RNG stream is untouched
+            M = DIM * DIM; cplx = args.gen != 'free_real'
+            s.noun = nn.Parameter(torch.randn(len(nouns), DIM, 2) / (2 * DIM) ** 0.5 if cplx else torch.randn(len(nouns), DIM) / DIM ** 0.5)   # E|x|^2 = 1
+            if args.gen == 'iso' and args.iso_param == 'exp':   # V = exp(iH): haar = unit-variance A (unitarily invariant, eigenphases wrap ~uniformly); near_id = vinit * A
+                G = torch.randn(len(verbs), M, M, 2) * (1.0 if args.tn_init == 'haar' else args.vinit)
+            else:                                               # qr / free: haar = Ginibre (QR -> exactly Haar; free: E|Ax|^2 = |x|^2); near_id = I + vinit * noise
+                G = torch.randn(len(verbs), M, M, 2) / (2 * M) ** 0.5 if cplx else torch.randn(len(verbs), M, M) / M ** 0.5
+                if args.tn_init == 'near_id':
+                    G = G * args.vinit * ((2 * M) ** 0.5 if cplx else M ** 0.5)
+                    (G[..., 0] if cplx else G).add_(torch.eye(M))
+            s.verb = nn.Parameter(G)
+            s.register_buffer('vmask', torch.ones(len(verbs), 1, 1, 1), persistent=False)
+            s.register_buffer('nmask', torch.ones(len(nouns), 1), persistent=False)
+            s.ovr = None; s.feat = Feat(); s.ln = nn.LayerNorm(s.feat.dim())
+            s.img = nn.Linear(s.feat.dim(), 2 * DIM * DIM * {'local': 2, 'localre': 3}.get(args.readout, 1))
+            return
         s.noun = nn.Parameter(torch.randn(len(nouns), 2 * DIM - 1) if args.noun_ansatz == 'msp' else torch.randn(len(nouns), args.L, NQ + args.anc_noun, NP_ENT))
         s.verb = nn.Parameter(torch.randn(len(verbs), args.Lverb, 2 * NQ + args.anc, NP_ENT) * args.vinit) if not args.verbwire else nn.Parameter(torch.randn(len(verbs), args.Lverb, args.verbwire, NP_ENT))
         if args.verbwire: s.wc = nn.Parameter(torch.randn(1, args.wl, 2 * NQ + args.verbwire, NP_ENT) * args.winit)
@@ -196,11 +236,23 @@ class SlotSVO(nn.Module):
     def text(s, caps):                                          # --normtrain: unit caption state in training AND evaluation (no norm / p0 prior anywhere)
         t = s.text_raw(caps); return t / t.abs().pow(2).sum(-1, keepdim=True).sqrt().clamp_min(1e-12) if args.normtrain else t
     def nstate(s, P):                                           # noun states from gathered (masked) noun parameters
+        if args.gen == 'iso': return F.normalize(torch.view_as_complex(P.contiguous()), dim=-1)
+        if args.gen == 'free': return torch.view_as_complex(P.contiguous())
+        if args.gen == 'free_real': return P.to(CD)
         return msp_state(P) if args.noun_ansatz == 'msp' else circuit(P, NQ + args.anc_noun)[:, :, 0].reshape(len(P), DIM, -1)[:, :, 0]
     def gather(s, caps):
         c = torch.tensor(caps, device=dev); g = lambda i: s.noun[i] * s.nmask[i] if args.noun_ansatz == 'hea' else s.noun[i]
         return g(c[:, 0]), s.verb[c[:, 1]] * s.vmask[c[:, 1]], g(c[:, 2])
+    def vops(s, vid):                                           # per-caption verb operators, built once per unique verb in the batch
+        u, inv = torch.unique(vid, return_inverse=True)
+        return (verb_op(s.verb[u]) if args.gen != 'circuit' else circuit(s.verb[u] * s.vmask[u], 2 * NQ))[inv]
     def text_raw(s, caps):
+        if args.gen != 'circuit' or (args.vmat and s.ovr is None):   # TN tree: t = V_verb (x (x) y), same tree and dims as the circuit path (--anc 0)
+            c = torch.tensor(caps, device=dev)
+            if args.gen != 'circuit': ns, no = s.nstate(s.noun[c[:, 0]]), s.nstate(s.noun[c[:, 2]])
+            else: Ps, _, Po = s.gather(caps); ns, no = s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)
+            xy = torch.einsum('ca,cb->cab', ns, no).reshape(len(caps), -1)
+            return torch.einsum('cij,cj->ci', s.vops(c[:, 1]), xy)
         Ps, Pv, Po = s.ovr if s.ovr is not None else s.gather(caps)
         if args.verbwire:                                       # |s> (x) |v> (x) |o>, then the shared coupling W (verb-independent)
             ns, no = s.roled(s.nstate(Ps), 0), s.roled(s.nstate(Po), 1)
@@ -280,7 +332,12 @@ if args.kd:
     print('KD teacher', len(teacher), 'members, weight', args.kdw, flush=True)
 kl = lambda s_, t_: F.kl_div(F.log_softmax(s_, -1), F.log_softmax(t_, -1), log_target=True, reduction='batchmean')
 print('params', sum(p.numel() for p in model.parameters()), f'L {args.L} Lverb {args.Lverb}', flush=True)
-if args.model == 'vqc' and args.R == 1:
+if args.gen != 'circuit':                                       # raw parameters vs manifold dof (unit noun: 2D-2 real; U(M): M^2; free: all entries)
+    _M = DIM * DIM; _dn = {'iso': 2 * DIM - 2, 'free': 2 * DIM, 'free_real': DIM}[args.gen]; _dv = {'iso': _M * _M, 'free': 2 * _M * _M, 'free_real': _M * _M}[args.gen]
+    print('TN text params raw: nouns', model.noun.numel(), 'verbs', model.verb.numel(), '| dof: nouns', len(nouns) * _dn, 'verbs', len(verbs) * _dv,
+          'total', len(nouns) * _dn + len(verbs) * _dv, '| image map', sum(p.numel() for p in list(model.ln.parameters()) + list(model.img.parameters()) + list(model.feat.parameters())),
+          f'gen {args.gen} iso_param {args.iso_param} tn_init {args.tn_init}', flush=True)
+elif args.model == 'vqc' and args.R == 1:
     _nv = int(model.vmask.sum().item()) * model.verb.shape[2] * NP_ENT
     _nn = int(model.nmask.sum().item()) * model.noun.shape[2] * NP_ENT if args.noun_ansatz == 'hea' else model.noun.numel()
     print('active word params: nouns', _nn, 'verbs', _nv, 'mean noun layers', model.nmask.reshape(len(nouns), -1).sum(1).mean().item(),
@@ -306,6 +363,9 @@ def evaluate(split):
     Pc, Nc = torch.cat(P), torch.cat(N)
     for ty in ('subj', 'verb', 'obj'):   # std accuracy by negative type (SVO-Probes: which slot the negative image changes)
         mk = torch.tensor(d[f'{ty}_neg'].values.astype(bool), device=Pc.device); res[f'std_{ty}'] = acc(Pc[mk], Nc[mk]); res[f'std_{ty}_n'] = int(mk.sum())
+    if args.dump_items and split == 'test':                    # per-item std margins (paired / kappa analyses across arms)
+        res['std_items'] = {'margin': (Pc - Nc).tolist(), 'neg_type': [('subj' if r.subj_neg else 'verb' if r.verb_neg else 'obj' if r.obj_neg else '?') for r in d.itertuples()],
+                            'svo': [f'{w(r.subj)}|{w(r.verb)}|{w(r.obj)}' for r in d.itertuples()], 'pos_image': [int(x) for x in d.pos_image_id], 'neg_image': [int(x) for x in d.neg_image_id]}
     if args.anc or args.anc_noun: res['p0_mean'] = torch.cat([(model.text_raw if hasattr(model, 'text_raw') else model.text)(list(d.cap.iloc[k:k + 512])).abs().pow(2).sum(-1) for k in range(0, len(d), 512)]).mean().item()
     for name in (['val_swap_full'] if split == 'val' else ['swap_full', 'swap95']):
         d = swaps[name]; key = name.replace('val_', '')
@@ -321,6 +381,9 @@ def evaluate(split):
         res[key] = acc(pos, neg); res[f'{key}_shuffled'] = acc(torch.cat(sp), torch.cat(sn))
         res[f'{key}_calibrated'] = acc(pos - mp, neg - mn); res[f'{key}_n'] = len(d)
         res[f'{key}_norm'] = acc(pos - torch.cat(lp), neg - torch.cat(ln_)); res[f'{key}_prior_only'] = acc(mp, mn); res['calref'] = args.calref
+        if args.dump_items and key == 'swap_full':
+            res['swap_full_items'] = {'margin': (pos - neg).tolist(), 'cal': ((pos - mp) - (neg - mn)).tolist(), 'prior': (mp - mn).tolist(), 'shuf': (torch.cat(sp) - torch.cat(sn)).tolist(),
+                                      'svo': [f'{w(r.subj)}|{w(r.verb)}|{w(r.obj)}' for r in d.itertuples()], 'pos_image': [int(x) for x in d.pos_image_id]}
         if args.dump and key == 'swap95':
             res['swap95_items'] = {'margin': (pos - neg).tolist(), 'margin_norm': (pos - torch.cat(lp) - neg + torch.cat(ln_)).tolist(), 'prior': (mp - mn).tolist(),
                                    'cal': ((pos - mp) - (neg - mn)).tolist(), 'shuf': (torch.cat(sp) - torch.cat(sn)).tolist(),
@@ -472,6 +535,40 @@ def entpow(K=256):
         out.append({'verb': iv[v], 'n_train': int(NV_[v]), 'e_haar': e_h, 'e_ctx': e_c, 'dev_ctx': dev_c, 'n_test_vneg': int(m.sum()),
                     'acc_test_vneg': acc(P[m], N[m]) if m.any() else None})
     model.train(); return out
+def unitcheck():                                                # CPU-cheap checks of the --gen / --vmat code paths
+    if args.evalck: model.load_state_dict(torch.load(args.evalck, map_location=dev))
+    out = {'gen': args.gen, 'iso_param': args.iso_param, 'tn_init': args.tn_init, 'evalck': args.evalck, 'n_nouns': len(nouns), 'n_verbs': len(verbs),
+           'params_total': sum(p.numel() for p in model.parameters()), 'params_noun': model.noun.numel(), 'params_verb': model.verb.numel(),
+           'params_image_map': sum(p.numel() for p in list(model.ln.parameters()) + list(model.img.parameters()) + list(model.feat.parameters()))}
+    caps = sorted(set(sets['train'].cap)); I = torch.eye(DIM * DIM, dtype=torch.complex128, device=dev)
+    dev_u = lambda V: max((V.conj().transpose(-1, -2) @ V - I).abs().max().item(), (V @ V.conj().transpose(-1, -2) - I).abs().max().item())
+    with torch.no_grad():
+        if args.gen != 'circuit':
+            A = model.verb.detach()
+            if args.gen == 'iso':
+                ip = args.iso_param
+                for prm in ('qr', 'exp'):                       # both parametrisations on the same tensors (unitary for any A)
+                    args.iso_param = prm; out[f'unitarity_err_c128_{prm}'] = dev_u(verb_op(A, torch.complex128))
+                    out[f'unitarity_err_c64_{prm}'] = dev_u(verb_op(A).to(torch.complex128))
+                args.iso_param = ip
+                if ip == 'qr':                                  # QR identity: Q R' = A with R' upper triangular, diag(R') > 0
+                    Ac = torch.view_as_complex(A.double().contiguous()); Q = verb_op(A, torch.complex128); Rp = Q.conj().transpose(-1, -2) @ Ac
+                    out['qr_lower_offdiag_max'] = torch.tril(Rp, -1).abs().max().item(); dg = torch.diagonal(Rp, dim1=-2, dim2=-1)
+                    out['qr_diag_min_real'] = dg.real.min().item(); out['qr_diag_max_abs_imag'] = dg.imag.abs().max().item()
+                ns = model.nstate(model.noun); out['noun_norm_err'] = (ns.abs().pow(2).sum(-1) - 1).abs().max().item()
+            t = torch.cat([model.text_raw(caps[a:a + 512]) for a in range(0, len(caps), 512)])
+            nr = t.abs().pow(2).sum(-1).sqrt(); out['caption_norm_min_max'] = [nr.min().item(), nr.max().item()]
+            out['caption_max_abs_imag'] = t.imag.abs().max().item(); out['verb_op_dtype'] = str(verb_op(A[:1]).dtype)
+        elif args.vmat:
+            v0 = args.vmat; args.vmat = 0; t0 = torch.cat([model.text_raw(caps[a:a + 512]) for a in range(0, len(caps), 512)])
+            args.vmat = v0; t1 = torch.cat([model.text_raw(caps[a:a + 512]) for a in range(0, len(caps), 512)])
+            out['vmat_vs_circuit_apply_max_abs_diff'] = (t0 - t1).abs().max().item()
+    model.train(); b = sets['train'].iloc[:256]                 # one backward pass of the score: gradients reach the word tensors (QR on CPU included)
+    model.score(list(b.cap), model.image(torch.tensor(b.pi.values))).sum().backward()
+    out['grad_noun_norm'] = model.noun.grad.norm().item(); out['grad_verb_norm'] = model.verb.grad.norm().item()
+    out['grad_finite'] = bool(torch.isfinite(model.noun.grad).all() and torch.isfinite(model.verb.grad).all())
+    json.dump(out, open(args.out + '.json', 'w'), indent=1); print('UNITCHECK', json.dumps(out), flush=True)
+if args.unitcheck: unitcheck(); raise SystemExit
 if args.fisher: fisher_analysis(); raise SystemExit
 if args.evalck:
     model.load_state_dict(torch.load(args.evalck, map_location=dev)); r = {'evalck': args.evalck, 'split_id': record['id'], 'test': evaluate('test'), 'args': vars(args)}
@@ -494,6 +591,16 @@ if args.ens:
     model = Ens()
     res = {'ens': args.ens.split(','), 'split_id': record['id'], 'val': evaluate('val'), 'test': evaluate('test'), 'args': vars(args)}
     json.dump(res, open(args.out + '.json', 'w'), indent=1); print('TEST', res['test'], flush=True); raise SystemExit
+@torch.no_grad()
+def tn_stats():                                                 # --gen != circuit: scale of the raw tensors (Adam's effective LR depends on it for scale-invariant QR / unit nouns)
+    A = model.verb.detach().cpu().double(); A = A if args.gen == 'free_real' else torch.view_as_complex(A.contiguous())
+    q = lambda x: [x.min().item(), x.median().item(), x.max().item()]
+    cn = A.abs().pow(2).sum(-2).sqrt().flatten(); nn_ = model.noun.detach().cpu().double().reshape(len(nouns), -1).norm(dim=-1)
+    st = {'verb_colnorm_min_med_max': q(cn), 'verb_fro_mean': A.flatten(1).norm(dim=-1).mean().item(), 'noun_norm_min_med_max': q(nn_)}
+    if args.gen == 'iso' and args.iso_param == 'qr': st['qr_absdiagR_min_med_max'] = q(torch.diagonal(torch.linalg.qr(A)[1], dim1=-2, dim2=-1).abs().flatten())
+    return st
+tn0 = tn_stats() if args.gen != 'circuit' else None
+if tn0: print('TNSTATS init', json.dumps(tn0), flush=True)
 best, best_ep, bad, hist = -1, -1, 0, []
 ema, nstep = ({k: v.detach().clone() for k, v in model.state_dict().items()} if args.ema else None), 0
 @torch.no_grad()
@@ -527,7 +634,7 @@ for ep in range(args.epochs):
         if ema is not None: nstep += 1; ema_update()
     if ema is not None: cur = {k: v_.detach().clone() for k, v_ in model.state_dict().items()}; model.load_state_dict(ema)
     v = evaluate('val'); m = (v['std'] + v['swap_full_calibrated' if args.sel == 'cal' else 'swap_full']) / 2
-    sched.step(m); hist.append({'epoch': ep, 'loss': tot, **v})
+    sched.step(m); hist.append({'epoch': ep, 'loss': tot, **v, **({'tn': tn_stats()} if tn0 else {})})
     print(f'ep {ep} loss {tot:.1f} val {v} ({time.time() - t0:.0f}s)', flush=True)
     if m > best + 1e-3: best, best_ep, bad = m, ep, 0; torch.save(model.state_dict(), args.out + '.pt')
     if ema is not None: model.load_state_dict(cur); model.train()
@@ -535,6 +642,6 @@ for ep in range(args.epochs):
         bad += 1
         if bad >= args.patience: break
 model.load_state_dict(torch.load(args.out + '.pt'))
-res = {'best_epoch': best_ep, 'split_id': record['id'], 'val': evaluate('val'), 'test': evaluate('test'), 'args': vars(args), 'history': hist}
+res = {'best_epoch': best_ep, 'split_id': record['id'], 'val': evaluate('val'), 'test': evaluate('test'), 'args': vars(args), 'history': hist, **({'tn_init_stats': tn0} if tn0 else {})}
 json.dump(res, open(args.out + '.json', 'w'), indent=1)
 print('TEST', res['test'], flush=True)
