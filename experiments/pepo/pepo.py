@@ -940,11 +940,15 @@ def do_calibrate(M, T, XC, grp, sd, BS, nb=4, lo=.1, hi=10.):
     if v != 'auto': return float(v)
     was = M.training; M.eval(); r = random.Random(sd + 3000); ps = [x for x in M.parameters() if x.requires_grad]; gm, gp = [], []
     nrm = lambda gs: math.sqrt(sum(float(x.double().pow(2).sum()) for x in gs if x is not None))
-    for _ in range(nb):
-        lm, lp = 0., None
+    for _ in range(nb):                                                                         # one task graph at a time (as training): peak memory = a training step's
+        gs, gpk = None, None
         for t in T:
-            a_, b_ = t.loss(M, r.sample(t.tri, BS), r, XC, r, grp, parts=True); lm = lm + a_; lp = b_ if b_ is not None else lp
-        gm.append(nrm(torch.autograd.grad(lm, ps, retain_graph=True, allow_unused=True))); gp.append(nrm(torch.autograd.grad(lp, ps, allow_unused=True)))
+            a_, b_ = t.loss(M, r.sample(t.tri, BS), r, XC, r, grp, parts=True)
+            if b_ is not None and b_.requires_grad: gpk = torch.autograd.grad(b_, ps, retain_graph=True, allow_unused=True)
+            ga = torch.autograd.grad(a_, ps, allow_unused=True); del a_, b_
+            gs = list(ga) if gs is None else [x if y is None else y if x is None else x + y for x, y in zip(gs, ga)]
+        assert gpk is not None, 'lambda rule: no photo with a triple in a calibration batch'
+        gm.append(nrm(gs)); gp.append(nrm(gpk))
     M.train(was); T[1].do_win = [0., 0., 0]; lam = sum(gm) / max(sum(gp), 1e-30)
     print(f'[DO] lambda rule: |grad main| {[round(x, 5) for x in gm]} |grad pair| {[round(x, 5) for x in gp]} -> ratio {lam:.5g}, clipped to [{lo}, {hi}]', flush=True)
     return min(hi, max(lo, lam))
