@@ -12,6 +12,14 @@ Arms: T2 T1 T2G T2F T2F1 T2N T2PS T2X T2c T2S T1g T2D T1D  |  P2 P1 P2G P2F P2N 
       positive weight w_m(i,o) = d^2 softmax(psi(z_m)) on the physical index of its INSERTION only (O^a -> w_m(a) O^a; the trace T, hence Z, every
       environment and phi's copy / cut mixture are untouched).  psi is a separate MLP (260-128-d^2, last layer 0: w = 1 exactly at init), built after
       every other module, so T2D's init equals T2's.  Lattice diagnostics (mi_*) stay on the bond network; *_w = with the field.  Every other arm is unchanged.
+      wf8b: T2DO (the plan's "T2DS"; T2DS itself would parse as T2D + permuted lattice and is refused) = T2D + a same-object two-insertion term with
+      constructed regrouping negatives.  Needs DO_PAIRS=<dopairs.pt> (dopairs.py): per VG-task photo with an entry (first DO_NPAIR (32) in batch order,
+      triple + alternative drawn with rng2), the two facts ta, tc sharing a subject instance X are grafted into ONE network (gf_raster, 4 insertions on
+      distinct sites, subject weights exp(f1 - base/2) restricted to the assigned instance's cells, objects free: L_exact's contraction) and scored
+      (X, X) against the regroupings (X, Y) and (Y, X); term = DO_LAMBDA * mean InfoNCE over the 3.  DO_LAMBDA = auto (default): at step 0, in eval mode,
+      on 4 batches of a separate rng, lambda = mean |grad main loss| / mean |grad pair term| over all parameters, clipped to [.1, 10]; stored in the checkpoint.
+      T2DO has exactly T2D's parameters and init and uses rng2 only, so its main batches equal T2D's.  With DO_PAIRS set, every D = 2 arm logs the
+      held pair contrast (K and prodK) at each eval (no_grad, own rng).  Every other arm is unchanged.
 Env: STEPS (9000) DEV QCHUNK (64) CKPT_ROWS (1) GRP (edges.pt) GRP_LAMBDA (.5) COMB_SRC (dir with joint.py, weak.py) MIX (G) TF32 (0)
      XC_DEV (device holding cells.pt X; default DEV: N x 64 x 256 fp16 = 3.5 GB at 108k rows; 'cpu' keeps it in host RAM)
      GATHER (select = index_select, default, accepted 31 Dec; index = v3a advanced indexing, bit-deterministic, +11% time)  BS (256)
@@ -217,6 +225,58 @@ def gf_raster(T, O, g, facts):
         z = new[(slice(None),) + (0,) * nf].sum(-1).detach().clamp_min(1e-300); logs = logs + z.log(); st = new / z.view(B, *([1] * (nf + 1)))
     return st[(slice(None),) + (C - 1,) * nf + (0,)] / st[(slice(None),) + (0,) * nf + (0,)]
 
+def _gf_row(st, Tr, t0, t1, g):
+    """wf8b: gf_raster's site loop over one lattice row (Tr [B, g, ...], t0 / t1 the facts' transfer tensors of the row's sites; t1 None for one fact)"""
+    B, Dh, Dv, nf = st.shape[0], Tr.shape[2], Tr.shape[4], st.dim() - 2; C = t0.shape[2]
+    for c in range(g):
+        x = st.reshape(B, C ** nf, Dv ** c, Dv, Dv ** (g - 1 - c), Dh)
+        new = torch.einsum('bspuql,blrud->bspdqr', x, Tr[:, c]).reshape(st.shape)
+        if nf == 1:
+            new = new + torch.einsum('bjpuql,bjJlrud->bJpdqr', x, t0[:, c]).reshape(st.shape)
+        else:
+            x2 = x.reshape(B, C, C, *x.shape[2:])
+            new = new + torch.einsum('bjkpuql,bjJlrud->bJkpdqr', x2, t0[:, c]).reshape(st.shape)
+            new = new + torch.einsum('bjkpuql,bkKlrud->bjKpdqr', x2, t1[:, c]).reshape(st.shape)
+        z = new[(slice(None),) + (0,) * nf].sum(-1).detach().clamp_min(1e-300); st = new / z.view(B, *([1] * (nf + 1)))
+    return st
+
+def gf_raster2(T, O, g, facts, ckpt=None):
+    """wf8b: gf_raster with the same per-site operations in the same order (equal forward), organised by rows, each row under activation checkpointing
+    when gradients are on (memory: only the g row-boundary states are kept for backward).  ckpt None = on iff grad is enabled."""
+    B, P, Dh, Dv = T.shape[0], T.shape[1], T.shape[2], T.shape[4]; d = facts[0]['al'].shape[1]; C = 2 * d + 2; nf = len(facts); Fd = Dv ** g * Dh
+    Od = O.reshape(B, P, d, d, *O.shape[3:]); trans = []
+    for f in facts:                                                                             # transfer tensors exactly as gf_raster
+        X = torch.einsum('bi,bpio...->bpo...', f['al'], Od); Y = torch.einsum('bi,bpio...->bpo...', f['be'], Od)
+        XR = torch.einsum('bpo...,bok->bpk...', X, f['R']); YR = torch.einsum('bpk...,bok->bpo...', Y, f['R'])
+        I = T.new_zeros(B, P, C, C, *T.shape[2:])
+        I[:, :, 0, 1:d + 1] = f['ws'][:, :, None, None, None, None, None] * X
+        I[:, :, 0, d + 1:2 * d + 1] = f['wo'][:, :, None, None, None, None, None] * Y
+        I[:, :, 1:d + 1, 2 * d + 1] = f['wo'][:, :, None, None, None, None, None] * YR
+        I[:, :, d + 1:2 * d + 1, 2 * d + 1] = f['ws'][:, :, None, None, None, None, None] * XR
+        trans.append(I)
+    st = T.new_zeros(B, *([C] * nf), Fd); st[(slice(None),) + (0,) * nf + (0,)] = 1.
+    ck = torch.is_grad_enabled() if ckpt is None else (ckpt and torch.is_grad_enabled())
+    for r in range(g):
+        sl = slice(g * r, g * (r + 1)); args = (st, T[:, sl], trans[0][:, sl], trans[1][:, sl] if nf == 2 else None, g)
+        st = checkpoint(_gf_row, *args, use_reentrant=False) if ck else _gf_row(*args)
+    return st[(slice(None),) + (C - 1,) * nf + (0,)] / st[(slice(None),) + (0,) * nf + (0,)]
+
+def pair_logits(M, T, O, h, g, qa, qc, mX, mY, ckpt=None):
+    """wf8b same-object term: log L of two facts (qa, qc [E, 6] rows of tr) grafted into one network (4 insertions on distinct sites, L_exact's weights:
+    subject exp(f1 - base/2), object exp(f2)), with the two SUBJECT weights restricted (masked to 0, not renormalised) to the assigned instances' cells.
+    T, O [E, P, ...] folded sites (field on O), h [E, P, 256], g [E, P]; mX, mY [E, P] bool.  -> [E, 3] = assignments (X, X) true, (X, Y), (Y, X)."""
+    E = qa.shape[0]; q = torch.cat([qa, qc]); q1, q2, al, be, R, _ = M.text(q[:, :2], q[:, 2:]); hh, gg = torch.cat([h, h]), torch.cat([g, g])
+    f1, f2 = torch.einsum('bmd,bd->bm', hh, q1) + gg, torch.einsum('bmd,bd->bm', hh, q2) + gg
+    base = torch.einsum('bmd,bd->bm', hh, M.E(q[:, 0])) + gg; ws, wo = f1 - base / 2, f2
+    facts, const = [], 0.
+    for k, mk in ((0, torch.cat([mX, mX, mY])), (1, torch.cat([mX, mY, mX]))):
+        sl = slice(k * E, (k + 1) * E); w_s = ws[sl].repeat(3, 1).masked_fill(~mk, -float('inf')); w_o = wo[sl].repeat(3, 1)
+        ms, mo = w_s.detach().amax(-1, keepdim=True), w_o.detach().amax(-1, keepdim=True); const = const + ms[:, 0] + mo[:, 0]
+        facts.append(dict(al=al[sl].repeat(3, 1), be=be[sl].repeat(3, 1), R=R[sl].repeat(3, 1, 1), ws=(w_s - ms).exp(), wo=(w_o - mo).exp()))
+    rep = lambda x: x.repeat(3, *([1] * (x.dim() - 1)))
+    L = gf_raster2(rep(T), rep(O), M.gs, facts, ckpt).clamp_min(1e-30).log() + const
+    return L.view(3, E).T
+
 # ------------------------------------------------------------------ generators and the model
 def init_generators(KG, d, D, eps=.05, noise=.1, gen=None):
     """k < KG/2: copy (bond label l = r = u = dn read by the physical diagonal, one map i mod D for all copy generators: distinct maps cancel
@@ -239,8 +299,13 @@ def parse_arm(arm):
         assert fam == 'T' and D == 2, f'{arm}: the N2 / NR negatives exist only as T2N2 / T2NR'
         return dict(kind='L', fam=fam, D=D, grp=False, filt=False, chi=1, neg=r, cnorm=False, perm=False, geo=False)
     assert not any(x in r for x in ('N2', 'NR', 'N1')), f'{arm}: N2 / NR exist only as the exact arms T2N2 / T2NR (no combinations); the N1 arm is spelled T2N'
+    if r == 'DO':                                                                              # wf8b: T2DO = T2D + same-object pair term, exact name only
+        assert fam == 'T' and D == 2, f'{arm}: the same-object pair term exists only as T2DO'
+        o = parse_arm(f'{fam}{D}D'); o['pairs'] = True; return o
+    assert 'O' not in r, f'{arm}: the same-object pair term exists only as the exact arm T2DO (no combinations)'
     ps = 'PS' in r; r = r.replace('PS', '')                                                   # wf5: predicate-swap negative (M4a control), not "P"+"S" (perm)
     fld = 'D' in r; r = r.replace('D', '')                                                    # wf8: decoupled per-cell readout field
+    assert not (fld and 'S' in r), f'{arm}: field + permuted lattice is not an arm; the plan\'s same-object arm "T2DS" is spelled T2DO'
     assert set(r) <= set('GFNXcSg1'), f'{arm}: unknown suffix {r!r}'
     o = dict(kind='L', fam=fam, D=D, grp='G' in r, filt='F' in r, chi=1 if 'F1' in r or 'F' not in r else 2, neg='PS' if ps else 'N' if 'N' in r else 'X' if 'X' in r else '',
              cnorm='c' in r, perm='S' in r, geo='g' in r)
@@ -314,7 +379,9 @@ class PEPO(nn.Module):
         # (= two_point(*sites_w(z)), checked against brute force in test_wf8).  Kh_bond / K1_bond: the bond network alone (MI diagnostics, smoke pass rule).
         wf = s.field(z); pi, pj = [x.to(wf.device) for x in pair_order(s.gs)]
         Kw = Kh * wf.index_select(1, pi)[:, :, :, None] * wf.index_select(1, pj)[:, :, None, :]
-        return dict(Kh=Kw, K1=K1 * wf, Kh_bond=Kh, K1_bond=K1, logZ=logZ, A=A, w=w, wf=wf)
+        out = dict(Kh=Kw, K1=K1 * wf, Kh_bond=Kh, K1_bond=K1, logZ=logZ, A=A, w=w, wf=wf)
+        if s.o.get('pairs'): out.update(T=T, Ow=O * wf[:, :, :, None, None, None, None])   # wf8b: the same folded sites for the pair term (= sites_w(z), no 2nd dropout draw)
+        return out
     # ---- text side
     def text(s, n, p):
         """n [Q,2], p [Q,4] -> pointer vectors q1, q2 [Q,256]; alpha, beta [Q,d]; R [Q,d,d]; r1 (geometry) or None"""
@@ -538,6 +605,58 @@ class Task:
         s.n_all = (len(s.tri), len(s.hel)); s.tri, s.hel = [i for i in s.tri if not s.dev[i]], [i for i in s.hel if not s.dev[i]]   # F1 (wf5): dev/test photos leave every loss
         s.n_drop = (s.n_all[0] - len(s.tri), s.n_all[1] - len(s.hel))
         s.pieces = None                                                                         # wf6: (row, tid) -> [piece pairs [2, P] bool]; set by set_pieces
+        s.prow, s.do_lambda, s.do_win = None, None, [0., 0., 0]                                  # wf8b: row -> triple ids (set_pairs); lambda of the current job; window sums
+    # ---- wf8b: same-object pair term (T2DO) and its held diagnostic
+    def set_pairs(s, PT, P):
+        """PT = dopairs.pt; keeps the triples of rows in this task's photo sets (train + held, dev rows already out of both)"""
+        assert PT['nmask'].shape[-1] == P, f'pair table is for {PT["nmask"].shape[-1]} cells, lattice has {P}'
+        assert int(PT['nrow']) == len(s.dev), 'pair table row count != comb rows'
+        assert not s.dev[PT['trow'].long()].any() and not s.dev[PT['nrow_of'].long()].any(), 'F1: pair entries on dev rows'
+        use = set(s.tri) | set(s.hel); s.prow = {}
+        s.pt = {k: PT[k].tolist() for k in ('ta', 'tc', 'tx', 'ty0', 'ty1', 'ty', 'tykind')}; s.nmask = PT['nmask'].bool()
+        for k, r_ in enumerate(PT['trow'].tolist()):
+            if r_ in use:
+                assert s.pt['ta'][k] in s.sets[r_] and s.pt['tc'][k] in s.sets[r_], f'pair triple {k} has a fact not on its row {r_}'
+                s.prow.setdefault(r_, []).append(k)
+        s.do_cov = sum(i in s.prow for i in s.tri) / max(1, len(s.tri)); s.do_cov_held = sum(i in s.prow for i in s.hel) / max(1, len(s.hel))
+        return s.do_cov
+    def pair_draw(s, ix, rng2, cap):
+        """for the photos of ix (batch order) with a triple, up to cap of them: (batch position, ta, tc, X node id, Y node id, kind), drawn with rng2"""
+        out = []
+        for j, i in enumerate(ix):
+            if len(out) >= cap: break
+            ks = s.prow.get(i)
+            if not ks: continue
+            k = ks[rng2.randrange(len(ks))]; y = rng2.randrange(s.pt['ty0'][k], s.pt['ty1'][k])
+            out.append((j, s.pt['ta'][k], s.pt['tc'][k], s.pt['tx'][k], s.pt['ty'][y], s.pt['tykind'][y]))
+        return out
+    def pair_batch(s, M, T, O, h, g, dr):
+        """logits [E, 3] of the drawn triples; T, O, h, g indexed by batch position"""
+        js = torch.tensor([x[0] for x in dr], device=T.device); tr = lambda c: s.tr[torch.tensor([x[c] for x in dr])].to(T.device)
+        nm = lambda c: s.nmask[torch.tensor([x[c] for x in dr])].to(T.device)
+        return pair_logits(M, T.index_select(0, js), O.index_select(0, js), h.index_select(0, js), g.index_select(0, js), tr(1), tr(2), nm(3), nm(4))
+    def pair_term(s, M, ax, ix, rng2):
+        """mean over the drawn photos of the 3-way InfoNCE (target = the true grouping (X, X)); 0 if none"""
+        dr = s.pair_draw(ix, rng2, int(os.environ.get('DO_NPAIR', 32)))
+        if not dr: return ax['h'].new_zeros(()), 0
+        lat = ax['lat']; Lg = s.pair_batch(M, lat['T'], lat['Ow'], ax['h'], ax['g'], dr)
+        l = F.cross_entropy(Lg, torch.zeros(len(dr), dtype=torch.long, device=Lg.device))
+        s.do_win[0] += l.item(); s.do_win[1] += (Lg[:, 0] > Lg[:, 1:].amax(-1)).float().mean().item(); s.do_win[2] += 1
+        return l, len(dr)
+    @torch.no_grad()
+    def pair_eval(s, M, XC, n=64):
+        """held diagnostic (eval mode, own rng): the first n held photos with a triple; K and the product projection prodK"""
+        rows = [i for i in s.hel if i in s.prow][:n]
+        if not rows: return None
+        dr = s.pair_draw(rows, random.Random(0), n); z = M.prep_z(cell_z(XC[s.cidx[torch.tensor(rows)].to(XC.device)].to(dev), M.gs))
+        T, O = M.sites_w(z); h, g = M.h(z), M.g(z)[..., 0]; K1 = two_point(T, O, M.gs, M.chi)[1]; Pn = K1.shape[1]
+        out = dict(n=len(dr), n_same=sum(x[5] for x in dr)); same = torch.tensor([x[5] == 1 for x in dr], device=z.device)
+        for tag, (Tq, Oq) in (('', (T, O)), ('_prodK', (K1.new_ones(len(rows), Pn, 1, 1, 1, 1), K1.reshape(len(rows), Pn, -1, 1, 1, 1, 1)))):
+            Lg = s.pair_batch(M, Tq, Oq, h, g, dr).double(); mg = Lg[:, 0] - Lg[:, 1:].mean(-1)
+            out['loss' + tag] = F.cross_entropy(Lg, torch.zeros(len(dr), dtype=torch.long, device=Lg.device)).item()
+            out['acc' + tag] = (Lg[:, 0] > Lg[:, 1:].amax(-1)).double().mean().item(); out['margin' + tag] = mg.mean().item()
+            if same.any(): out['margin_same' + tag] = mg[same].mean().item()
+        return out
     # ---- wf6: M4b negatives (T2N2, T2NR)
     def set_pieces(s, PT, P):
         """PT = n2pieces.pt (row, tid, piece [M, 2, 64]); keeps entries of rows in this task's photo sets whose tid is a fact of the row"""
@@ -588,10 +707,11 @@ class Task:
     def lookup(s, key):
         if s.tid is None: s.tid = {tuple(r): k for k, r in enumerate(s.tr.tolist())}
         return s.tid.get(key, -1)
-    def loss(s, M, ix, rng, XC, rng2=None, grp=None, train=True):
+    def loss(s, M, ix, rng, XC, rng2=None, grp=None, train=True, parts=False):
+        """parts (wf8b, lambda calibration): -> (main loss, unweighted pair term or None) instead of the weighted sum"""
         assert not s.dev[torch.as_tensor(ix)].any(), 'F1: a dev/test photo reached a loss'
         t = [rng.choice(s.f[i]) for i in ix]; q = s.tr[torch.tensor(t)].to(dev); z = cell_z(XC[s.cidx[torch.tensor(ix)].to(XC.device)].to(dev, non_blocking=True), M.gs)
-        need = train and isinstance(M, PEPO) and (M.o['neg'] or M.o['grp'])
+        need = train and isinstance(M, PEPO) and (M.o['neg'] or M.o['grp'] or bool(M.o.get('pairs')))
         S, ax = M.score(z, q[:, :2], q[:, 2:], aux=True) if need else (M.score(z, q[:, :2], q[:, 2:]), None)
         same = torch.tensor([[a in s.sets[j] for j in ix] for a in t], device=dev); eye = torch.eye(len(ix), dtype=torch.bool, device=dev)
         S = S.masked_fill(same & ~eye, -1e4); y = torch.arange(len(ix), device=dev); ST = S.T
@@ -614,6 +734,11 @@ class Task:
         l = (F.cross_entropy(S, y) + F.cross_entropy(ST, y)) / 2
         if need and M.o['grp'] and grp is not None:
             yy, ww = grp; ri = torch.tensor(ix, device=dev); l = l + float(os.environ.get('GRP_LAMBDA', .5)) * M.grouping_loss(ax['lat'].get('Kh_bond', ax['lat']['Kh']), yy[ri].float(), ww[ri].float())   # edges.pt is indexed by comb row
+        if need and M.o.get('pairs'):                                                           # wf8b (T2DO): same-object pair term, VG-fact task only (rows with a triple)
+            pl = s.pair_term(M, ax, ix, rng2)[0] if s.prow is not None else None
+            if parts: return l, pl
+            if pl is not None: l = l + s.do_lambda * pl
+        elif parts: return l, None
         return l
 
 @torch.no_grad()
@@ -686,7 +811,7 @@ def code_md5():
     try: return hashlib.md5(open(os.path.abspath(__file__), 'rb').read()).hexdigest()
     except OSError: return None
 
-RUN_ENV = ('STEPS', 'BS', 'GRP', 'GRP_LAMBDA', 'MIX', 'TF32', 'QCHUNK', 'GATHER', 'CKPT_ROWS', 'XC_DEV', 'COMB_SRC', 'KEEP', 'N2_PIECES', 'N2_LAMBDA')
+RUN_ENV = ('STEPS', 'BS', 'GRP', 'GRP_LAMBDA', 'MIX', 'TF32', 'QCHUNK', 'GATHER', 'CKPT_ROWS', 'XC_DEV', 'COMB_SRC', 'KEEP', 'N2_PIECES', 'N2_LAMBDA', 'DO_PAIRS', 'DO_LAMBDA', 'DO_NPAIR')
 
 def read_log(fn):
     """records of a run's .log.jsonl after resumes: the last record per step wins (steps after the last checkpoint are replayed identically), resume markers dropped"""
@@ -737,6 +862,12 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
         PF = os.environ.get('N2_PIECES'); assert PF, 'T2N2 / T2NR need N2_PIECES=<n2pieces.pt> (n2pieces.py)'
         cov = T[1].set_pieces(torch.load(PF, weights_only=False), g * g)
         print(f'[N2] piece table {PF}: {len(T[1].pieces)} (row, fact) keys on the VG-fact task; share of sampled VG facts with a piece {cov:.3f}; lambda {float(os.environ.get("N2_LAMBDA", 1.))}', flush=True)
+    is_do = lambda j: not j.startswith('JC') and bool(parse_arm(j.split(':')[0]).get('pairs'))
+    if any(is_do(j) for j in todo): assert os.environ.get('DO_PAIRS'), 'T2DO needs DO_PAIRS=<dopairs.pt> (dopairs.py)'
+    if os.environ.get('DO_PAIRS'):                                                              # wf8b: T2DO's pair term; held pair diagnostic for every D = 2 arm
+        cov = T[1].set_pairs(torch.load(os.environ['DO_PAIRS'], weights_only=False), g * g)
+        print(f'[DO] pair table {os.environ["DO_PAIRS"]}: {len(T[1].prow)} rows with a triple on the VG-fact task; share of train photos {cov:.3f}, held {T[1].do_cov_held:.3f}; '
+              f'npair {int(os.environ.get("DO_NPAIR", 32))}, lambda {os.environ.get("DO_LAMBDA", "auto")}', flush=True)
     nstep_proc, test_sig = 0, os.environ.get('PEPO_TEST_SIGNAL_AFTER')                         # test hook: 'n:SIG' sends SIG to itself after n steps of this process
     for a, sd in (j.split(':') for j in todo):
         fn, ck = f'{O}/{a}_s{sd}.pt', f'{O}/{a}_s{sd}.ckpt.pt'
@@ -757,13 +888,18 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
             logf.write(json.dumps(dict(resume=k0, at=time.strftime('%Y-%m-%dT%H:%M:%S'), md5=code_md5())) + '\n'); logf.flush(); stf.write(f'# resume {k0}\n')
             print(f'[resume] {a}:{sd} from step {k0} (best {best[0]:.4f} at {best[1]})', flush=True)
         else: print(a, sd, 'parameters', npar, flush=True)
+        T[1].do_lambda, T[1].do_win = None, [0., 0., 0]
+        if isinstance(M, PEPO) and M.o.get('pairs'):                                            # wf8b: lambda fixed once per run (resume: from the checkpoint)
+            if os.path.exists(ck): T[1].do_lambda = C['do_lambda']
+            else: T[1].do_lambda = do_calibrate(M, T, XC, grp, int(sd), BS)
+            print(f'[DO] {a}:{sd} lambda {T[1].do_lambda:.6g}', flush=True)
         print(f'JOB START {a}:{sd} at {time.strftime("%Y-%m-%dT%H:%M:%S%z")} step {k0} host {os.uname()[1]} md5 {code_md5()}', flush=True)
         if STOP_AT > 0 and k0 >= STOP_AT:                                                       # wf8: a relaunch of a finished smoke does nothing
             print(f'RUN STOPPED {a}:{sd} already at step {k0} >= STOP_AT {STOP_AT}', flush=True); logf.close(); stf.close(); sys.exit(STOP_EXIT)
         def save_ckpt(step):
             logf.flush(); atomic_save(dict(arm=a, seed=int(sd), STEPS=STEPS, BS=BS, step=step, model=M.state_dict(), opt=opt.state_dict(), sch=sch.state_dict(),
                                        rng=rng.getstate(), rng2=rng2.getstate(), rng_state=rng_state(), best=best, hist=hist, tot=tot, last=last,
-                                       sec=time.time() - t0, env=env, md5=code_md5(), params=npar), ck)
+                                       sec=time.time() - t0, env=env, md5=code_md5(), params=npar, **({} if T[1].do_lambda is None else dict(do_lambda=T[1].do_lambda))), ck)
         for k in range(k0, STEPS):
             M.train(); opt.zero_grad(); ls = []
             for t in T: l = t.loss(M, rng.sample(t.tri, BS), rng, XC, rng2, grp); l.backward(); ls.append(l.item()); tot += ls[-1] / 2
@@ -777,6 +913,10 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
                         M.prodK = True; r3 = random.Random(0); rec['held_prodK'] = [sum(t.loss(M, ix, r3, XC, train=False).item() for ix in (t.hel[:BS], t.hel[-BS:]) for _ in range(4)) / 8 for t in T]; M.prodK = False
                     t0_ = T[0]; ix = t0_.hel[:16]; q = t0_.tr[torch.tensor([t0_.f[i][0] for i in ix])].to(dev); rec.update(diagnostics(M, cell_z(XC[cidx[torch.tensor(ix)].to(XC.device)].to(dev), g), q[:, :2], q[:, 2:]))
                 if isinstance(M, PEPO) and M.o['neg'] in ('N2', 'NR') and getattr(T[1], 'n2_last', None): rec['n2_last_batch'] = T[1].n2_last   # wf6: negatives used, mean S_neg - S_pos
+                if T[1].prow is not None and isinstance(M, PEPO) and M.D == 2 and not M.filt and not M.o['geo']:   # wf8b: held pair contrast (K vs prodK), own rng
+                    rec['pair_held'] = T[1].pair_eval(M, XC)
+                    if T[1].do_lambda is not None:
+                        w_ = T[1].do_win; rec['do_lambda'] = T[1].do_lambda; rec['pair_train'] = dict(loss=w_[0] / max(1, w_[2]), acc=w_[1] / max(1, w_[2]), steps=w_[2]); T[1].do_win = [0., 0., 0]
                 logf.write(json.dumps(rec) + '\n'); logf.flush(); hist.append([round(x, 3) for x in h])
                 if sum(h) < best[0]: best = (sum(h), k + 1, {q_: x.detach().cpu().clone() for q_, x in M.state_dict().items()})
                 if k == EV - 1: print(f'{a}:{sd} {EV} steps {time.time() - t0:.0f}s loss {tot / EV:.3f} held {h}', flush=True)
@@ -792,6 +932,22 @@ def run(comb, cells, O, jobs, STEPS=int(os.environ.get('STEPS', 9000)), BS=int(o
         atomic_save(dict(held=sum(hist[-1]) if hist else None, epoch=STEPS, model=M.state_dict(), arm=a, params=npar), f'{O}/{a}_s{sd}_last.pt')
         logf.close(); stf.close()
     print('RUN DONE', flush=True)
+
+def do_calibrate(M, T, XC, grp, sd, BS, nb=4, lo=.1, hi=10.):
+    """wf8b lambda rule (fixed before any run): eval mode (no dropout, no torch rng draws), nb batches of a separate rng Random(seed + 3000) (rng / rng2 untouched);
+    lambda = mean ||grad(main loss of both tasks)|| / mean ||grad(pair term)|| over all parameters, clipped to [lo, hi].  DO_LAMBDA = <number> overrides."""
+    v = os.environ.get('DO_LAMBDA', 'auto')
+    if v != 'auto': return float(v)
+    was = M.training; M.eval(); r = random.Random(sd + 3000); ps = [x for x in M.parameters() if x.requires_grad]; gm, gp = [], []
+    nrm = lambda gs: math.sqrt(sum(float(x.double().pow(2).sum()) for x in gs if x is not None))
+    for _ in range(nb):
+        lm, lp = 0., None
+        for t in T:
+            a_, b_ = t.loss(M, r.sample(t.tri, BS), r, XC, r, grp, parts=True); lm = lm + a_; lp = b_ if b_ is not None else lp
+        gm.append(nrm(torch.autograd.grad(lm, ps, retain_graph=True, allow_unused=True))); gp.append(nrm(torch.autograd.grad(lp, ps, allow_unused=True)))
+    M.train(was); T[1].do_win = [0., 0., 0]; lam = sum(gm) / max(sum(gp), 1e-30)
+    print(f'[DO] lambda rule: |grad main| {[round(x, 5) for x in gm]} |grad pair| {[round(x, 5) for x in gp]} -> ratio {lam:.5g}, clipped to [{lo}, {hi}]', flush=True)
+    return min(hi, max(lo, lam))
 
 @torch.no_grad()
 def mi0(cells, n=256):
