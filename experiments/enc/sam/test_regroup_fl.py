@@ -20,10 +20,6 @@ W, keep = R.weights(items('22', []), True); check('no admissible alternative: it
 c = torch.randn(N, 4, 1, dtype=torch.float64, generator=g).expand(-1, -1, M); b0 = torch.randn(N, 1, dtype=torch.float64, generator=g).expand(-1, M)
 for alts in subsets['22']:
     d = (L(c, b0) * R.weights(items('22', alts), True)[0]).sum(1); check(f'image-blind 2+2 J, alts {alts}: .5', right(d).eq(.5).all().item(), f'max |D| {d.abs().max():.1e}')
-for k in subsets:
-    for alts in subsets[k]:
-        W = R.weights(items(k, alts), True)[0]; Do = (L(c, b0) * W).sum(1); Ds = torch.stack([(L(c, b0) * W).sum(1) for _ in range(8)])   # same on every photo
-        check(f'image-blind {k} J*, alts {alts}: .5', right(Do - Ds.mean(0)).eq(.5).all().item())
 off = torch.randn(N, 4, 1, dtype=torch.float64, generator=g) * 5
 for alts in subsets['22']:
     W = R.weights(items('22', alts), True)[0]; e = ((L(S + off, base) * W).sum(1) - (L(S, base) * W).sum(1)).abs().max().item()
@@ -55,5 +51,26 @@ if os.path.exists(f'{H}/joint.py') and os.path.exists(f'{H}/mask.py'):
     check('dis_marks.run: FL weights with all admissible == default', torch.equal(a, b_), f'J {a.mean():.3f}')
     N = n; take('um_diag.py', 'run'); perm = torch.arange(n); d0 = run(mdl, Rg, perm, 8)[0]; I['w'] = W; d1 = run(mdl, Rg, perm, 8)[0]
     e = (d0 - d1).abs().max().item(); check('um_diag.run: FL weights with all admissible == default (D to 1e-12)', e < 1e-12 and d0.abs().max() > 1e-3, f'max err {e:.1e}, max |D| {d0.abs().max():.2f}')
+    # image-blind J*: the harness's own run() and stats() with a photo-independent model (every photo gives the same regions) and
+    # weights that differ between items (random subset of alternatives, both kinds)
+    ident = torch.arange(n); PERMS = [ident] + [(ident + s_) % n for s_ in (1, 7, 13, 5, 11, 3, 17, 9)]; ELIG = torch.ones(n, 4, dtype=torch.float64)
+    Rb = tuple(t[:1].expand_as(t).clone() for t in Rg)
+    take('um_diag.py', 'stats')
+    def jstar(fn, R_):
+        out = [fn(mdl, R_, pm, 8) for pm in PERMS]; r = dict(D=torch.stack([o[0] for o in out]), DD=torch.stack([o[1] for o in out]))
+        globals()['RAW'] = {('c', 'a', 'p', s_): r for s_ in range(3)}; return stats('c', 'a', 'p')['Jstar'], r['D']
+    src = [x for x in ast.parse(open(f'{H}/um_diag.py').read()).body if getattr(x, 'name', '') == 'run']; src = ast.get_source_segment(open(f'{H}/um_diag.py').read(), src[0])
+    assert src.count("I['w'].to(dev)[j]") == 1; ns = dict(globals()); exec(src.replace("I['w'].to(dev)[j]", "I['w'].to(dev)[p]").replace('def run(', 'def bad_run('), ns)
+    for k in ('22', '21', 'mixed'):
+        it = [dict(kind=kk, alts_fl=subsets[kk][int(torch.randint(len(subsets[kk]), (1,), generator=g))]) for kk in [k if k != 'mixed' else ('22', '21')[i % 2] for i in range(n)]]
+        I['w'] = R.weights(it, True)[0]; ns['I'] = I
+        js, Dm_ = jstar(run, Rb); check(f'image-blind J* through um_diag run + stats, {k}: .5 on every item', js.eq(.5).all().item() and Dm_[0].abs().max() > 1e-3, f'max |D| {Dm_[0].abs().max():.2f}')
+        js2, _ = jstar(run, Rg); check(f'control {k}: a photo-dependent input does give J* != .5', not js2.eq(.5).all().item(), f'mean J* {js2.mean():.3f}')
+        js3, _ = jstar(ns['bad_run'], Rb); check(f'control {k}: weights indexed by photo (wrong) is caught', not js3.eq(.5).all().item(), f'mean J* {js3.mean():.3f}')
+    # rule-v2 fields: same weights as default when nothing changes; a merged fact leaves the true group
+    for k in ('22', '21'):
+        a_ = R.weights([dict(kind=k, alts_fl2=R.ALTS[k], true_fl2=R.TRUE[k])], True, 'alts_fl2')[0]; check(f'fl2 field, all admissible, {k} == default', torch.equal(a_, R.weights([dict(kind=k)])[0]))
+    a_ = R.weights([dict(kind='22', alts_fl2=[[[0, 3], [2]]], true_fl2=[[2, 3], [0]])], True, 'alts_fl2')[0]
+    check('fl2 merged 2+2 -> 2+1 (fact 1 gone): + pair (2,3), - pair (0,3)', a_[0].tolist() == [0., 1., 0., 0., -1., 0.])
 else: print('SKIP harness run() tests: joint.py / mask.py not in', H)
 print('ALL TESTS PASSED')
