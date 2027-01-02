@@ -19,7 +19,7 @@ def run(M, I, R, k):
         x, b, v = X[j], Bx[j], V[j]; nn_, pr = I['noun'][j.cpu()].to(dev), I['pred'][j.cpu()].to(dev); z = torch.cat([x, (b[..., :2] + b[..., 2:]) / 2, b[..., 2:] - b[..., :2]], -1); h, g = M.h(z), M.g(z)[..., 0]
         if k:
             w = torch.cat([nn_[:, :1, 0], nn_[:, :, 1]], 1); u = (torch.einsum('bmd,bwd->bwm', h, M.E(w)) + g[:, None]).masked_fill(~v[:, None], -1e9); t = u.topk(min(k, u.shape[2]), 2).indices; v = torch.zeros_like(v).scatter_(1, t.flatten(1), True) & v
-        S = [torch.logsumexp(M(x, b, v, nn_[:, f], pr[:, f]).double(), 2) for f in range(4)]; base = ((h * M.E(nn_[:, 0, 0])[:, None]).sum(-1) + g).double(); d = torch.stack([torch.logsumexp((S[a] + S[c] - base).masked_fill(~v, -1e9), 1) for a, c in PA], 1) @ WT; out.append((d > 1e-6).double() + .5 * (d.abs() <= 1e-6)); keep.append(v)
+        S = [torch.logsumexp(M(x, b, v, nn_[:, f], pr[:, f]).double(), 2) for f in range(4)]; base = ((h * M.E(nn_[:, 0, 0])[:, None]).sum(-1) + g).double(); d = torch.stack([torch.logsumexp((S[a] + S[c] - base).masked_fill(~v, -1e9), 1) for a, c in PA], 1); d = d @ WT if 'w' not in I else (d * I['w'].to(dev)[j]).sum(1); out.append((d > 1e-6).double() + .5 * (d.abs() <= 1e-6)); keep.append(v)
     return torch.cat(out).cpu(), torch.cat(keep)
 def cover(I, R, v):
     q, o = [], []
@@ -35,6 +35,10 @@ def sweep(I, pools, cells, t):
             for a in 'CJ': T[c, p, a] = torch.stack([run(model(c, a, s), I, R, 0)[0] for s in range(3)]).mean(0)
             print(f"{t} {c} pool {p:8s} C {T[c, p, 'C'].mean():.3f} J {T[c, p, 'J'].mean():.3f} J - C {f(ci(T[c, p, 'J'] - T[c, p, 'C']))}", flush=True)
     return T
+FL = os.environ.get('FL_ITEMS')   # default off. Set to fresh2_items_fl.json: score D_fl over 'alts_fl' on the 953 items only (regroup_fl.py)
+if FL:
+    import sys as _s; _s.path.insert(0, HERE); from regroup_fl import fl_subset
+    assert not os.path.exists('dis_out_fl.pt'); n = sweep(fl_subset(IN['f2'], FL), ('all', '38', 'labelled'), ('Um', 'Us', 'Ux'), '953-FL'); torch.save(dict(f2=n), 'dis_out_fl.pt'); print('DIS MARKS FL DONE'); _s.exit(0)
 o = sweep(IN['old'], ('all', '38', 'labelled'), ('Um', 'Us', 'Ux'), 'OLD'); assert abs(o['Um', 'all', 'J'].mean() - .608) < .003; c = max(('Us', 'Ux'), key=lambda c: o[c, 'all', 'J'].mean().item()); print('CHOSEN', c)
 n = sweep(IN['f2'], ('all', '38', 'labelled'), ('Um', c), '953'); assert abs(n['Um', '38', 'J'].mean() - .549) < .005 and abs(n['Um', 'labelled', 'J'].mean() - .791) < .004; torch.save(dict(old=o, f2=n, chosen=c), 'dis_out.pt')
 a, b = ci(n[c, 'all', 'J'] - n['Um', 'all', 'J']), ci(n[c, 'labelled', 'J'] - n['Um', 'labelled', 'J']); print('MARK 1, all automatic regions, J minus Um-J, needs +.05 and lower > 0:', f(a), 'PASS' if a[0] >= .05 and a[1] > 0 else 'MISS'); print('MARK 2, labelled boxes, J minus Um-J, needs >= -.03:', f(b), 'PASS' if b[0] >= -.03 else 'MISS'); print('J - C, all automatic regions:', f(ci(n[c, 'all', 'J'] - n[c, 'all', 'C'])), '| 12 + 38, J minus Um-J', f(ci(n[c, '38', 'J'] - n['Um', '38', 'J']))); print('DIS MARKS DONE')
